@@ -11,12 +11,13 @@ Only stdlib is used, so nothing needs to be installed.
 """
 import json
 import os
+import re
 import sys
 import time
 import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 # data-api.binance.vision = Binance public market-data mirror (not geo-blocked on cloud servers)
 BASE = os.getenv("BINANCE_BASE", "https://data-api.binance.vision")
@@ -177,7 +178,76 @@ def send_telegram(text):
     urllib.request.urlopen(urllib.request.Request(url, data=body), timeout=20).read()
 
 
+TF_TV = {"15m": "15", "30m": "30", "1h": "60", "2h": "120", "4h": "240", "1d": "D"}
+IST = timezone(timedelta(hours=5, minutes=30))
+
+
+def analyze(closes):
+    """Returns (side_now, last_signal, candles_ago, index_of_last_signal)."""
+    n = len(closes)
+    mavg, ott = compute_ott(closes)
+    side = "BUY" if mavg[n - 1] > ott[n - 3] else "SELL"
+    for k in range(n - 1, 2, -1):
+        if mavg[k] > ott[k - 2] and mavg[k - 1] <= ott[k - 3]:
+            return side, "BUY", n - 1 - k, k
+        if mavg[k] < ott[k - 2] and mavg[k - 1] >= ott[k - 3]:
+            return side, "SELL", n - 1 - k, k
+    return side, None, None, None
+
+
+def manual_scan(text):
+    """On-demand mode: SCAN_COINS="BTC ETH 4h" -> check those coins and reply on Telegram."""
+    tf = "1h"
+    coins = []
+    for tok in re.split(r"[\s,]+", text.strip()):
+        if tok.lower() in TF_TV:
+            tf = tok.lower()
+        elif tok:
+            coins.append(tok)
+    blocks = []
+    for raw in coins[:8]:
+        sym = re.sub(r"[^A-Z0-9]", "", raw.upper())
+        if not sym:
+            continue
+        if not sym.endswith("USDT"):
+            sym += "USDT"
+        base = sym[:-4]
+        try:
+            kl = http_get("/api/v3/klines", {"symbol": sym, "interval": tf, "limit": CANDLES}, retries=1)
+        except Exception:  # noqa
+            blocks.append(f"Couldn't find {base}/USDT on Binance.")
+            continue
+        now_ms = int(time.time() * 1000)
+        kl = [k for k in kl if k[6] < now_ms]
+        if len(kl) < 60:
+            blocks.append(f"Not enough history for {base}/USDT.")
+            continue
+        closes = [float(k[4]) for k in kl]
+        side, sig, ago, idx = analyze(closes)
+        icon = "🟢" if side == "BUY" else "🔴"
+        lines = [f"{icon} {base}/USDT · {tf.upper()}",
+                 f"Side now: {side} (price-average {'above' if side == 'BUY' else 'below'} OTT)"]
+        if sig:
+            when = datetime.fromtimestamp((kl[idx][6] + 1) / 1000, IST).strftime("%d %b, %I:%M %p") + " IST"
+            if ago == 0:
+                lines.append(f"🔔 New {sig} signal on the latest closed candle ({when})")
+            else:
+                lines.append(f"Last signal: {sig}, {ago} candle{'s' if ago != 1 else ''} ago ({when})")
+        else:
+            lines.append("No recent crossover found in the loaded history.")
+        lines.append(f"Last close: {fmt_price(closes[-1])}")
+        lines.append(f"https://www.tradingview.com/chart/?symbol=BINANCE:{sym}&interval={TF_TV[tf]}")
+        blocks.append("\n".join(lines))
+    if not blocks:
+        blocks.append("No coins given. Example: BTC ETH 4h")
+    send_telegram("\n\n".join(blocks)[:4000])
+
+
 def main():
+    manual = os.getenv("SCAN_COINS", "").strip()
+    if manual:
+        manual_scan(manual)
+        return
     symbols = get_symbols()
     print(f"Scanning {len(symbols)} pairs on {INTERVAL}...")
     with ThreadPoolExecutor(max_workers=8) as ex:
@@ -224,4 +294,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-
