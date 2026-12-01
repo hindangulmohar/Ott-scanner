@@ -3,7 +3,12 @@ name: OTT scan
 on:
   schedule:
     - cron: "2,32 * * * *"   # twice an hour: just after the 1H candle closes, and a backup 30 min later
-  workflow_dispatch:          # lets you run it manually from the Actions tab
+  workflow_dispatch:          # manual run from the Actions tab
+    inputs:
+      coins:
+        description: "Optional: coins to check now, e.g. BTC ETH 4h (leave empty for the full scan)"
+        required: false
+        default: ""
 
 concurrency:
   group: ott-scan
@@ -19,6 +24,7 @@ jobs:
         with:
           python-version: "3.12"
       - name: Restore alert memory
+        if: ${{ inputs.coins == '' }}
         uses: actions/cache@v4
         with:
           path: state.json
@@ -29,3 +35,4 @@ jobs:
         env:
           TG_TOKEN: ${{ secrets.TG_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+          SCAN_COINS: ${{ inputs.coins }}
