@@ -1,0 +1,197 @@
+#!/usr/bin/env python3
+"""
+OTT (Optimized Trend Tracker) scanner for crypto, 1H timeframe.
+
+Scans the most-traded Binance USDT pairs, computes OTT exactly like the
+TradingView script (VAR moving average, period 2, percent 1.4 by default),
+and sends a Telegram message when the LAST CLOSED candle gives a
+BUY (MAvg crosses above OTT) or SELL (MAvg crosses below OTT).
+
+Only stdlib is used, so nothing needs to be installed.
+"""
+import json
+import os
+import sys
+import time
+import urllib.parse
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
+
+# data-api.binance.vision = Binance public market-data mirror (not geo-blocked on cloud servers)
+BASE = os.getenv("BINANCE_BASE", "https://data-api.binance.vision")
+INTERVAL = os.getenv("INTERVAL", "1h")
+TOP_N = int(os.getenv("TOP_N", "300"))                    # how many pairs to scan (by 24h volume)
+MIN_QUOTE_VOLUME = float(os.getenv("MIN_QUOTE_VOLUME", "1000000"))  # skip illiquid pairs (USDT)
+OTT_PERIOD = int(os.getenv("OTT_PERIOD", "2"))
+OTT_PERCENT = float(os.getenv("OTT_PERCENT", "1.4"))
+CANDLES = int(os.getenv("CANDLES", "500"))                # history for the indicator to settle
+TG_TOKEN = os.getenv("TG_TOKEN", "")
+TG_CHAT_ID = os.getenv("TG_CHAT_ID", "")
+
+STABLES = {"USDC", "FDUSD", "TUSD", "USDP", "DAI", "BUSD", "USDE", "EUR", "AEUR", "UST", "PAXG", "XUSD", "USD1"}
+
+
+def http_get(path, params=None, retries=3):
+    url = BASE + path
+    if params:
+        url += "?" + urllib.parse.urlencode(params)
+    last = None
+    for attempt in range(retries):
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "ott-scanner/1.0"})
+            with urllib.request.urlopen(req, timeout=20) as r:
+                return json.loads(r.read().decode())
+        except Exception as e:  # noqa
+            last = e
+            time.sleep(1.5 * (attempt + 1))
+    raise last
+
+
+def compute_ott(closes, period=OTT_PERIOD, percent=OTT_PERCENT):
+    """Port of KivancOzbilgic's OTT Pine script (MAtype = VAR). Returns (mavg, ott)."""
+    n = len(closes)
+    valpha = 2.0 / (period + 1)
+    vud = [0.0] * n
+    vdd = [0.0] * n
+    for i in range(1, n):
+        d = closes[i] - closes[i - 1]
+        vud[i] = d if d > 0 else 0.0
+        vdd[i] = -d if d < 0 else 0.0
+
+    mavg = [0.0] * n
+    for i in range(n):
+        if i >= 8:  # sum over last 9 bars, like math.sum(x, 9)
+            ud = sum(vud[i - 8:i + 1])
+            dd = sum(vdd[i - 8:i + 1])
+            cmo = (ud - dd) / (ud + dd) if (ud + dd) != 0 else 0.0
+        else:
+            cmo = 0.0
+        a = valpha * abs(cmo)
+        prev = mavg[i - 1] if i > 0 else 0.0
+        mavg[i] = a * closes[i] + (1 - a) * prev
+
+    long_stop = [0.0] * n
+    short_stop = [0.0] * n
+    direction = [1] * n
+    ott = [0.0] * n
+    for i in range(n):
+        fark = mavg[i] * percent * 0.01
+        ls = mavg[i] - fark
+        ss = mavg[i] + fark
+        if i > 0:
+            ls_prev = long_stop[i - 1]
+            ss_prev = short_stop[i - 1]
+            if mavg[i] > ls_prev:
+                ls = max(ls, ls_prev)
+            if mavg[i] < ss_prev:
+                ss = min(ss, ss_prev)
+            d = direction[i - 1]
+            if d == -1 and mavg[i] > ss_prev:
+                d = 1
+            elif d == 1 and mavg[i] < ls_prev:
+                d = -1
+            direction[i] = d
+        long_stop[i] = ls
+        short_stop[i] = ss
+        mt = ls if direction[i] == 1 else ss
+        if mavg[i] > mt:
+            ott[i] = mt * (200 + percent) / 200
+        else:
+            ott[i] = mt * (200 - percent) / 200
+    return mavg, ott
+
+
+def last_signal(closes):
+    """Signal on the last candle in `closes`: 'BUY', 'SELL' or None.
+    Pine: crossover(MAvg, OTT[2]) / crossunder(MAvg, OTT[2])."""
+    if len(closes) < 60:
+        return None
+    mavg, ott = compute_ott(closes)
+    i = len(closes) - 1
+    o_now, o_prev = ott[i - 2], ott[i - 3]
+    if mavg[i] > o_now and mavg[i - 1] <= o_prev:
+        return "BUY"
+    if mavg[i] < o_now and mavg[i - 1] >= o_prev:
+        return "SELL"
+    return None
+
+
+def get_symbols():
+    data = http_get("/api/v3/ticker/24hr")
+    out = []
+    for t in data:
+        s = t["symbol"]
+        if not s.endswith("USDT"):
+            continue
+        base = s[:-4]
+        if base in STABLES or base.endswith(("UP", "DOWN", "BULL", "BEAR")):
+            continue
+        qv = float(t["quoteVolume"])
+        if qv < MIN_QUOTE_VOLUME:
+            continue
+        out.append((qv, s))
+    out.sort(reverse=True)
+    return [s for _, s in out[:TOP_N]]
+
+
+def scan_symbol(sym):
+    try:
+        kl = http_get("/api/v3/klines", {"symbol": sym, "interval": INTERVAL, "limit": CANDLES})
+        now_ms = int(time.time() * 1000)
+        kl = [k for k in kl if k[6] < now_ms]  # drop the still-open candle -> no repainting
+        closes = [float(k[4]) for k in kl]
+        sig = last_signal(closes)
+        if sig:
+            return (sym, sig, closes[-1], kl[-1][6])
+    except Exception as e:  # noqa
+        print(f"[warn] {sym}: {e}", file=sys.stderr)
+    return None
+
+
+def fmt_price(p):
+    return f"{p:,.2f}" if p >= 1 else f"{p:.6f}".rstrip("0")
+
+
+def send_telegram(text):
+    if not (TG_TOKEN and TG_CHAT_ID):
+        print("[dry-run] Telegram not configured. Message would be:\n" + text)
+        return
+    url = f"https://api.telegram.org/bot{TG_TOKEN}/sendMessage"
+    body = urllib.parse.urlencode({"chat_id": TG_CHAT_ID, "text": text, "disable_web_page_preview": "true"}).encode()
+    urllib.request.urlopen(urllib.request.Request(url, data=body), timeout=20).read()
+
+
+def main():
+    symbols = get_symbols()
+    print(f"Scanning {len(symbols)} pairs on {INTERVAL}...")
+    with ThreadPoolExecutor(max_workers=8) as ex:
+        results = [r for r in ex.map(scan_symbol, symbols) if r]
+    buys = [r for r in results if r[1] == "BUY"]
+    sells = [r for r in results if r[1] == "SELL"]
+    print(f"BUY: {len(buys)}  SELL: {len(sells)}")
+    if not results:
+        return
+
+    def lines(rs, icon):
+        out = []
+        for sym, sig, price, close_ms in rs:
+            link = f"https://www.tradingview.com/chart/?symbol=BINANCE:{sym}&interval=60"
+            out.append(f"{icon} {sym[:-4]}/USDT  {fmt_price(price)}\n{link}")
+        return out
+
+    ts = datetime.now(timezone.utc).strftime("%d %b %H:%M UTC")
+    parts = [f"OTT {INTERVAL} signals ({ts})"]
+    if buys:
+        parts.append("\n".join(["BUY signals"] + lines(buys, "🟢")))
+    if sells:
+        parts.append("\n".join(["SELL signals"] + lines(sells, "🔴")))
+    msg = "\n\n".join(parts)
+    # Telegram limit is 4096 chars; split if needed
+    while msg:
+        send_telegram(msg[:4000])
+        msg = msg[4000:]
+
+
+if __name__ == "__main__":
+    main()
