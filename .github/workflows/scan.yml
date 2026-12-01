@@ -2,8 +2,12 @@ name: OTT scan
 
 on:
   schedule:
-    - cron: "2 * * * *"   # every hour at minute 2 (after the 1H candle closes)
-  workflow_dispatch:       # lets you run it manually from the Actions tab
+    - cron: "2,32 * * * *"   # twice an hour: just after the 1H candle closes, and a backup 30 min later
+  workflow_dispatch:          # lets you run it manually from the Actions tab
+
+concurrency:
+  group: ott-scan
+  cancel-in-progress: false
 
 jobs:
   scan:
@@ -14,6 +18,12 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      - name: Restore alert memory
+        uses: actions/cache@v4
+        with:
+          path: state.json
+          key: ott-state-${{ github.run_id }}
+          restore-keys: ott-state-
       - name: Run scanner
         run: python ott_scanner.py
         env:
