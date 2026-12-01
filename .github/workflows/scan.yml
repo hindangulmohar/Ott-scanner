@@ -1,0 +1,21 @@
+name: OTT scan
+
+on:
+  schedule:
+    - cron: "2 * * * *"   # every hour at minute 2 (after the 1H candle closes)
+  workflow_dispatch:       # lets you run it manually from the Actions tab
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Run scanner
+        run: python ott_scanner.py
+        env:
+          TG_TOKEN: ${{ secrets.TG_TOKEN }}
+          TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
