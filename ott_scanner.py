@@ -28,6 +28,8 @@ OTT_PERCENT = float(os.getenv("OTT_PERCENT", "1.4"))
 CANDLES = int(os.getenv("CANDLES", "500"))                # history for the indicator to settle
 TG_TOKEN = os.getenv("TG_TOKEN", "")
 TG_CHAT_ID = os.getenv("TG_CHAT_ID", "")
+STATE_FILE = os.getenv("STATE_FILE", "state.json")        # remembers what was already alerted
+MAX_AGE_MIN = int(os.getenv("MAX_AGE_MIN", "50"))         # ignore signals from candles closed longer ago than this
 
 STABLES = {"USDC", "FDUSD", "TUSD", "USDP", "DAI", "BUSD", "USDE", "EUR", "AEUR", "UST", "PAXG", "XUSD", "USD1"}
 
@@ -153,6 +155,19 @@ def fmt_price(p):
     return f"{p:,.2f}" if p >= 1 else f"{p:.6f}".rstrip("0")
 
 
+def load_state():
+    try:
+        with open(STATE_FILE) as f:
+            return json.load(f)
+    except Exception:  # noqa
+        return {}
+
+
+def save_state(state):
+    with open(STATE_FILE, "w") as f:
+        json.dump(state, f)
+
+
 def send_telegram(text):
     if not (TG_TOKEN and TG_CHAT_ID):
         print("[dry-run] Telegram not configured. Message would be:\n" + text)
@@ -167,10 +182,20 @@ def main():
     print(f"Scanning {len(symbols)} pairs on {INTERVAL}...")
     with ThreadPoolExecutor(max_workers=8) as ex:
         results = [r for r in ex.map(scan_symbol, symbols) if r]
-    buys = [r for r in results if r[1] == "BUY"]
-    sells = [r for r in results if r[1] == "SELL"]
-    print(f"BUY: {len(buys)}  SELL: {len(sells)}")
-    if not results:
+    now_ms = int(time.time() * 1000)
+    state = load_state()
+    fresh = []
+    for sym, sig, price, close_ms in results:
+        if now_ms - close_ms > MAX_AGE_MIN * 60 * 1000:
+            continue  # too old (e.g. after a long GitHub delay or lost state)
+        if state.get(sym) == f"{sig}:{close_ms}":
+            continue  # already alerted on a previous run
+        fresh.append((sym, sig, price, close_ms))
+    buys = [r for r in fresh if r[1] == "BUY"]
+    sells = [r for r in fresh if r[1] == "SELL"]
+    print(f"Signals on last closed candle: {len(results)}  |  new: BUY {len(buys)}, SELL {len(sells)}")
+    if not fresh:
+        save_state(state)
         return
 
     def lines(rs, icon):
@@ -191,7 +216,12 @@ def main():
     while msg:
         send_telegram(msg[:4000])
         msg = msg[4000:]
+    # only remember alerts after they were sent successfully
+    for sym, sig, price, close_ms in fresh:
+        state[sym] = f"{sig}:{close_ms}"
+    save_state(state)
 
 
 if __name__ == "__main__":
     main()
+
