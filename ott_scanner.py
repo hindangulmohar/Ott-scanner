@@ -9,6 +9,7 @@ BUY (MAvg crosses above OTT) or SELL (MAvg crosses below OTT).
 
 Only stdlib is used, so nothing needs to be installed.
 """
+import html
 import json
 import os
 import re
@@ -29,6 +30,12 @@ OTT_PERCENT = float(os.getenv("OTT_PERCENT", "1.4"))
 CANDLES = int(os.getenv("CANDLES", "500"))                # history for the indicator to settle
 TG_TOKEN = os.getenv("TG_TOKEN", "")
 TG_CHAT_ID = os.getenv("TG_CHAT_ID", "")
+# Where the coin name in an alert links to (TradingView, so it can open in the TradingView iPhone app).
+# Placeholders: {COIN}=BTC, {SYM}=BTCUSDT, {TF}=chart interval code (60 = 1 hour).
+LINK_TEMPLATE = os.getenv("LINK_TEMPLATE", "https://www.tradingview.com/chart/?symbol=BINANCE:{SYM}&interval={TF}")
+# A second small "alt" link next to each coin, using TradingView's symbol-page format, so you can
+# test which style opens your app. Set ALT_LINK_TEMPLATE to an empty value to hide it.
+ALT_LINK_TEMPLATE = os.getenv("ALT_LINK_TEMPLATE", "https://www.tradingview.com/symbols/{SYM}/?exchange=BINANCE")
 STATE_FILE = os.getenv("STATE_FILE", "state.json")        # remembers what was already alerted
 MAX_AGE_MIN = int(os.getenv("MAX_AGE_MIN", "50"))         # ignore signals from candles closed longer ago than this
 
@@ -170,16 +177,52 @@ def save_state(state):
 
 
 def send_telegram(text):
+    """Sends an HTML-formatted message (so the coin name can be a tappable link)."""
     if not (TG_TOKEN and TG_CHAT_ID):
         print("[dry-run] Telegram not configured. Message would be:\n" + text)
         return
     url = f"https://api.telegram.org/bot{TG_TOKEN}/sendMessage"
-    body = urllib.parse.urlencode({"chat_id": TG_CHAT_ID, "text": text, "disable_web_page_preview": "true"}).encode()
+    body = urllib.parse.urlencode({
+        "chat_id": TG_CHAT_ID, "text": text, "parse_mode": "HTML", "disable_web_page_preview": "true",
+    }).encode()
     urllib.request.urlopen(urllib.request.Request(url, data=body), timeout=20).read()
+
+
+def send_in_chunks(lines, limit=3800):
+    """Sends lines in several messages if too long (Telegram limit is 4096 characters).
+    Splits only BETWEEN lines so an HTML link is never cut in half."""
+    cur = ""
+    for ln in lines:
+        if cur and len(cur) + len(ln) + 1 > limit:
+            send_telegram(cur.strip("\n"))
+            cur = ln
+        else:
+            cur = f"{cur}\n{ln}" if cur else ln
+    if cur.strip():
+        send_telegram(cur.strip("\n"))
 
 
 TF_TV = {"15m": "15", "30m": "30", "1h": "60", "2h": "120", "4h": "240", "1d": "D"}
 IST = timezone(timedelta(hours=5, minutes=30))
+
+
+def _fill(template, base, tf_code):
+    return (template.replace("{COIN}", base.upper()).replace("{SYM}", base.upper() + "USDT")
+            .replace("{TF}", tf_code))
+
+
+def coin_link(base, label, tf_code="60"):
+    """Coin name as a tappable TradingView link."""
+    url = _fill(LINK_TEMPLATE, base, tf_code)
+    return f'<a href="{html.escape(url, quote=True)}">{html.escape(label)}</a>'
+
+
+def alt_link(base, tf_code="60"):
+    """Small extra link to the symbol page (for testing which link style opens your app)."""
+    if not ALT_LINK_TEMPLATE.strip():
+        return ""
+    url = _fill(ALT_LINK_TEMPLATE, base, tf_code)
+    return f'  (<a href="{html.escape(url, quote=True)}">alt</a>)'
 
 
 def analyze(closes):
@@ -225,7 +268,7 @@ def manual_scan(text):
         closes = [float(k[4]) for k in kl]
         side, sig, ago, idx = analyze(closes)
         icon = "🟢" if side == "BUY" else "🔴"
-        lines = [f"{icon} {base}/USDT · {tf.upper()}",
+        lines = [f"{icon} {coin_link(base, base + '/USDT', TF_TV[tf])} · {tf.upper()}{alt_link(base, TF_TV[tf])}",
                  f"Side now: {side} (price-average {'above' if side == 'BUY' else 'below'} OTT)"]
         if sig:
             when = datetime.fromtimestamp((kl[idx][6] + 1) / 1000, IST).strftime("%d %b, %I:%M %p") + " IST"
@@ -236,11 +279,13 @@ def manual_scan(text):
         else:
             lines.append("No recent crossover found in the loaded history.")
         lines.append(f"Last close: {fmt_price(closes[-1])}")
-        lines.append(f"https://www.tradingview.com/chart/?symbol=BINANCE:{sym}&interval={TF_TV[tf]}")
         blocks.append("\n".join(lines))
     if not blocks:
         blocks.append("No coins given. Example: BTC ETH 4h")
-    send_telegram("\n\n".join(blocks)[:4000])
+    flat = []
+    for b in blocks:
+        flat += b.split("\n") + [""]
+    send_in_chunks(flat)
 
 
 def main():
@@ -271,21 +316,17 @@ def main():
     def lines(rs, icon):
         out = []
         for sym, sig, price, close_ms in rs:
-            link = f"https://www.tradingview.com/chart/?symbol=BINANCE:{sym}&interval=60"
-            out.append(f"{icon} {sym[:-4]}/USDT  {fmt_price(price)}\n{link}")
+            base = sym[:-4]
+            out.append(f"{icon} {coin_link(base, base + '/USDT')}  {fmt_price(price)}{alt_link(base)}")
         return out
 
     ts = datetime.now(timezone.utc).strftime("%d %b %H:%M UTC")
-    parts = [f"OTT {INTERVAL} signals ({ts})"]
+    out_lines = [f"OTT {INTERVAL} signals ({ts})", ""]
     if buys:
-        parts.append("\n".join(["BUY signals"] + lines(buys, "🟢")))
+        out_lines += ["BUY signals"] + lines(buys, "🟢") + [""]
     if sells:
-        parts.append("\n".join(["SELL signals"] + lines(sells, "🔴")))
-    msg = "\n\n".join(parts)
-    # Telegram limit is 4096 chars; split if needed
-    while msg:
-        send_telegram(msg[:4000])
-        msg = msg[4000:]
+        out_lines += ["SELL signals"] + lines(sells, "🔴")
+    send_in_chunks(out_lines)
     # only remember alerts after they were sent successfully
     for sym, sig, price, close_ms in fresh:
         state[sym] = f"{sig}:{close_ms}"
@@ -294,3 +335,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+
