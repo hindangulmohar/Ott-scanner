@@ -4,8 +4,9 @@ OTT (Optimized Trend Tracker) scanner for crypto, 1H timeframe.
 
 Scans the most-traded Binance USDT pairs, computes OTT exactly like the
 TradingView script (VAR moving average, period 2, percent 1.4 by default),
-and sends a Telegram message when the LAST CLOSED candle gives a
-BUY (MAvg crosses above OTT) or SELL (MAvg crosses below OTT).
+and sends a Telegram message when OTT flips: BUY (MAvg crosses above OTT) or
+SELL (MAvg crosses below OTT). CONFIRMED = on the last closed candle.
+EARLY = on the candle that is still forming (like TradingView's live chart).
 
 Only stdlib is used, so nothing needs to be installed.
 """
@@ -38,6 +39,9 @@ LINK_TEMPLATE = os.getenv("LINK_TEMPLATE", "https://www.tradingview.com/chart/?s
 ALT_LINK_TEMPLATE = os.getenv("ALT_LINK_TEMPLATE", "https://www.tradingview.com/symbols/{SYM}/?exchange=BINANCE")
 STATE_FILE = os.getenv("STATE_FILE", "state.json")        # remembers what was already alerted
 MAX_AGE_MIN = int(os.getenv("MAX_AGE_MIN", "50"))         # ignore signals from candles closed longer ago than this
+# EARLY alerts: also check the candle that is still forming, like TradingView's live chart does.
+# They arrive much sooner but can reverse before the candle closes. Set EARLY_ALERTS=0 to turn off.
+EARLY_ALERTS = os.getenv("EARLY_ALERTS", "1") == "1"
 
 STABLES = {"USDC", "FDUSD", "TUSD", "USDP", "DAI", "BUSD", "USDE", "EUR", "AEUR", "UST", "PAXG", "XUSD", "USD1"}
 
@@ -112,19 +116,37 @@ def compute_ott(closes, period=OTT_PERIOD, percent=OTT_PERCENT):
     return mavg, ott
 
 
-def last_signal(closes):
-    """Signal on the last candle in `closes`: 'BUY', 'SELL' or None.
+def recent_signal(closes, lookback=1):
+    """Newest BUY/SELL cross among the last `lookback` candles in `closes`.
+    Returns (signal, bars_back); bars_back=0 means the very last candle.
     Pine: crossover(MAvg, OTT[2]) / crossunder(MAvg, OTT[2])."""
     if len(closes) < 60:
-        return None
+        return None, None
     mavg, ott = compute_ott(closes)
-    i = len(closes) - 1
-    o_now, o_prev = ott[i - 2], ott[i - 3]
-    if mavg[i] > o_now and mavg[i - 1] <= o_prev:
-        return "BUY"
-    if mavg[i] < o_now and mavg[i - 1] >= o_prev:
-        return "SELL"
-    return None
+    n = len(closes)
+    for back in range(lookback):
+        i = n - 1 - back
+        o_now, o_prev = ott[i - 2], ott[i - 3]
+        if mavg[i] > o_now and mavg[i - 1] <= o_prev:
+            return "BUY", back
+        if mavg[i] < o_now and mavg[i - 1] >= o_prev:
+            return "SELL", back
+    return None, None
+
+
+def last_signal(closes):
+    """Signal on the last candle in `closes`: 'BUY', 'SELL' or None."""
+    return recent_signal(closes, 1)[0]
+
+
+def interval_minutes(iv):
+    n = int(re.sub(r"\D", "", iv) or 60)
+    return n * {"m": 1, "h": 60, "d": 1440}.get(iv[-1], 60)
+
+
+# How many of the most recent closed candles to check for a fresh cross. On 15m this is 2, so a
+# delayed GitHub run still catches the previous candle's flip instead of missing it.
+RECENT_BARS = max(1, -(-MAX_AGE_MIN // interval_minutes(INTERVAL)))
 
 
 def get_symbols():
@@ -149,11 +171,17 @@ def scan_symbol(sym):
     try:
         kl = http_get("/api/v3/klines", {"symbol": sym, "interval": INTERVAL, "limit": CANDLES})
         now_ms = int(time.time() * 1000)
-        kl = [k for k in kl if k[6] < now_ms]  # drop the still-open candle -> no repainting
-        closes = [float(k[4]) for k in kl]
-        sig = last_signal(closes)
+        closed = [k for k in kl if k[6] < now_ms]  # candles that have finished
+        out = []
+        sig, back = recent_signal([float(k[4]) for k in closed], RECENT_BARS)
         if sig:
-            return (sym, sig, closes[-1], kl[-1][6])
+            out.append((sym, sig, float(closed[-1][4]), closed[-1 - back][6], "CONFIRMED"))
+        if EARLY_ALERTS and len(kl) > len(closed):  # the last candle is still forming
+            live = [float(k[4]) for k in kl]
+            sig = last_signal(live)
+            if sig:
+                out.append((sym, sig, live[-1], kl[-1][0], "EARLY"))
+        return out
     except Exception as e:  # noqa
         print(f"[warn] {sym}: {e}", file=sys.stderr)
     return None
@@ -240,7 +268,7 @@ def analyze(closes):
 
 def manual_scan(text):
     """On-demand mode: SCAN_COINS="BTC ETH 4h" -> check those coins and reply on Telegram."""
-    tf = "1h"
+    tf = INTERVAL if INTERVAL in TF_TV else "1h"   # default timeframe = the scanner's timeframe
     coins = []
     for tok in re.split(r"[\s,]+", text.strip()):
         if tok.lower() in TF_TV:
@@ -296,43 +324,61 @@ def main():
     symbols = get_symbols()
     print(f"Scanning {len(symbols)} pairs on {INTERVAL}...")
     with ThreadPoolExecutor(max_workers=8) as ex:
-        results = [r for r in ex.map(scan_symbol, symbols) if r]
+        results = [r for rs in ex.map(scan_symbol, symbols) if rs for r in rs]
     now_ms = int(time.time() * 1000)
     state = load_state()
-    fresh = []
-    for sym, sig, price, close_ms in results:
-        if now_ms - close_ms > MAX_AGE_MIN * 60 * 1000:
+    fresh = {"EARLY": [], "CONFIRMED": []}
+    for sym, sig, price, ref_ms, kind in results:
+        if kind == "CONFIRMED" and now_ms - ref_ms > MAX_AGE_MIN * 60 * 1000:
             continue  # too old (e.g. after a long GitHub delay or lost state)
-        if state.get(sym) == f"{sig}:{close_ms}":
+        skey = sym if kind == "CONFIRMED" else "E:" + sym
+        if state.get(skey) == f"{sig}:{ref_ms}":
             continue  # already alerted on a previous run
-        fresh.append((sym, sig, price, close_ms))
-    buys = [r for r in fresh if r[1] == "BUY"]
-    sells = [r for r in fresh if r[1] == "SELL"]
-    print(f"Signals on last closed candle: {len(results)}  |  new: BUY {len(buys)}, SELL {len(sells)}")
-    if not fresh:
+        fresh[kind].append((sym, sig, price, ref_ms, skey))
+    print(f"Signals found: {len(results)}  |  new EARLY: {len(fresh['EARLY'])}, "
+          f"new CONFIRMED: {len(fresh['CONFIRMED'])}")
+    if not fresh["EARLY"] and not fresh["CONFIRMED"]:
         save_state(state)
         return
 
-    def lines(rs, icon):
+    tf_code = TF_TV.get(INTERVAL, "60")
+
+    def lines(rs, icon, show_close=False):
         out = []
-        for sym, sig, price, close_ms in rs:
+        for sym, sig, price, ref_ms, skey in rs:
             base = sym[:-4]
-            out.append(f"{icon} {coin_link(base, base + '/USDT')}  {fmt_price(price)}{alt_link(base)}")
+            when = ""
+            if show_close:  # candle close time of this signal, in IST
+                when = "  · " + datetime.fromtimestamp((ref_ms + 1) / 1000, IST).strftime("%H:%M")
+            out.append(f"{icon} {coin_link(base, base + '/USDT', tf_code)}  {fmt_price(price)}{when}"
+                       f"{alt_link(base, tf_code)}")
         return out
 
-    ts = datetime.now(timezone.utc).strftime("%d %b %H:%M UTC")
-    out_lines = [f"OTT {INTERVAL} signals ({ts})", ""]
-    if buys:
-        out_lines += ["BUY signals"] + lines(buys, "🟢") + [""]
-    if sells:
-        out_lines += ["SELL signals"] + lines(sells, "🔴")
+    def section(kind, header):
+        rs = fresh[kind]
+        if not rs:
+            return []
+        show_close = kind == "CONFIRMED"
+        buys = [r for r in rs if r[1] == "BUY"]
+        sells = [r for r in rs if r[1] == "SELL"]
+        out = [header]
+        if buys:
+            out += ["BUY"] + lines(buys, "🟢", show_close)
+        if sells:
+            out += ["SELL"] + lines(sells, "🔴", show_close)
+        return out + [""]
+
+    sent_at = datetime.now(IST).strftime("%H:%M")
+    out_lines = [f"OTT {INTERVAL} alerts · sent {sent_at} IST", ""]
+    out_lines += section("EARLY", "⚡ EARLY: flipped on the candle still open (can reverse before it closes)")
+    out_lines += section("CONFIRMED", "✅ CONFIRMED: candle closed (time after each coin, IST)")
     send_in_chunks(out_lines)
     # only remember alerts after they were sent successfully
-    for sym, sig, price, close_ms in fresh:
-        state[sym] = f"{sig}:{close_ms}"
+    for kind in fresh:
+        for sym, sig, price, ref_ms, skey in fresh[kind]:
+            state[skey] = f"{sig}:{ref_ms}"
     save_state(state)
 
 
 if __name__ == "__main__":
     main()
-
