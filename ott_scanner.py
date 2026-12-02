@@ -350,8 +350,11 @@ def main():
         for sym, sig, price, ref_ms, skey in rs:
             base = sym[:-4]
             when = ""
-            if show_close:  # candle close time of this signal, in IST
-                when = "  · " + datetime.fromtimestamp((ref_ms + 1) / 1000, IST).strftime("%H:%M")
+            if show_close:  # candle close time of this signal (IST) and how long ago that was
+                age = max(0, (now_ms - (ref_ms + 1)) // 60000)
+                age_txt = f"{age}m ago" if age < 60 else f"{age // 60}h{age % 60:02d}m ago"
+                when = ("  · " + datetime.fromtimestamp((ref_ms + 1) / 1000, IST).strftime("%H:%M")
+                        + f" ({age_txt})")
             out.append(f"{icon} {coin_link(base, base + '/USDT', tf_code)}  {fmt_price(price)}{when}"
                        f"{alt_link(base, tf_code)}")
         return out
