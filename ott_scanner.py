@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """
-OTT (Optimized Trend Tracker) scanner for crypto, 1H timeframe.
+OTT (Optimized Trend Tracker) scanner for crypto.
 
-Scans the most-traded Binance USDT pairs, computes OTT exactly like the
-TradingView script (VAR moving average, period 2, percent 1.4 by default),
-and sends a Telegram message when OTT flips: BUY (MAvg crosses above OTT) or
-SELL (MAvg crosses below OTT). CONFIRMED = on the last closed candle.
-EARLY = on the candle that is still forming (like TradingView's live chart).
+Follows the TradingView script "Optimized Trend Tracker" (KivancOzbilgic), default inputs:
+source = close, OTT Period 2, OTT Percent 1.4, moving average type VAR.
+Signals are the script's default Buy / Sell labels ("Support Line Crossing Signals"):
+    BUY  = crossover(MAvg, OTT[2])        SELL = crossunder(MAvg, OTT[2])
+Scans the most-traded Binance USDT pairs and sends a Telegram message when a signal is CONFIRMED
+on a closed candle. Optional EARLY alerts (candle still forming) are off by default.
 
 Only stdlib is used, so nothing needs to be installed.
 """
@@ -28,7 +29,7 @@ TOP_N = int(os.getenv("TOP_N", "300"))                    # how many pairs to sc
 MIN_QUOTE_VOLUME = float(os.getenv("MIN_QUOTE_VOLUME", "1000000"))  # skip illiquid pairs (USDT)
 OTT_PERIOD = int(os.getenv("OTT_PERIOD", "2"))
 OTT_PERCENT = float(os.getenv("OTT_PERCENT", "1.4"))
-CANDLES = int(os.getenv("CANDLES", "500"))                # history for the indicator to settle
+CANDLES = int(os.getenv("CANDLES", "1000"))               # history for the indicator to settle (Binance max 1000)
 TG_TOKEN = os.getenv("TG_TOKEN", "")
 TG_CHAT_ID = os.getenv("TG_CHAT_ID", "")
 # Where the coin name in an alert links to (TradingView, so it can open in the TradingView iPhone app).
@@ -40,8 +41,9 @@ ALT_LINK_TEMPLATE = os.getenv("ALT_LINK_TEMPLATE", "https://www.tradingview.com/
 STATE_FILE = os.getenv("STATE_FILE", "state.json")        # remembers what was already alerted
 MAX_AGE_MIN = int(os.getenv("MAX_AGE_MIN", "50"))         # ignore signals from candles closed longer ago than this
 # EARLY alerts: also check the candle that is still forming, like TradingView's live chart does.
-# They arrive much sooner but can reverse before the candle closes. Set EARLY_ALERTS=0 to turn off.
-EARLY_ALERTS = os.getenv("EARLY_ALERTS", "1") == "1"
+# They arrive sooner but can reverse before the candle closes (fake breakouts). OFF by default:
+# only signals confirmed on a CLOSED candle are sent. Set EARLY_ALERTS=1 to turn them on.
+EARLY_ALERTS = os.getenv("EARLY_ALERTS", "0") == "1"
 
 STABLES = {"USDC", "FDUSD", "TUSD", "USDP", "DAI", "BUSD", "USDE", "EUR", "AEUR", "UST", "PAXG", "XUSD", "USD1"}
 
