@@ -44,6 +44,11 @@ MAX_AGE_MIN = int(os.getenv("MAX_AGE_MIN", "50"))         # ignore signals from 
 # They arrive sooner but can reverse before the candle closes (fake breakouts). OFF by default:
 # only signals confirmed on a CLOSED candle are sent. Set EARLY_ALERTS=1 to turn them on.
 EARLY_ALERTS = os.getenv("EARLY_ALERTS", "0") == "1"
+# Coins to skip, comma separated. These Binance pairs behave like tokenized stocks/ETFs (names ending
+# in B, share-like prices), not cryptocurrencies. Add or remove names in scan.yml (EXCLUDE_COINS).
+EXCLUDE = {c.strip().upper() for c in os.getenv(
+    "EXCLUDE_COINS", "MUB,SNDKB,ANTB,CRCLB,SPCXB,MSTRB,SKHYB,SOXSB,KORUB,SNXXB").split(",") if c.strip()}
+VOLUME = {}   # 24h USDT volume per pair, filled by get_symbols()
 
 STABLES = {"USDC", "FDUSD", "TUSD", "USDP", "DAI", "BUSD", "USDE", "EUR", "AEUR", "UST", "PAXG", "XUSD", "USD1"}
 
@@ -159,11 +164,12 @@ def get_symbols():
         if not s.endswith("USDT"):
             continue
         base = s[:-4]
-        if base in STABLES or base.endswith(("UP", "DOWN", "BULL", "BEAR")):
+        if base in STABLES or base in EXCLUDE or base.endswith(("UP", "DOWN", "BULL", "BEAR")):
             continue
         qv = float(t["quoteVolume"])
         if qv < MIN_QUOTE_VOLUME:
             continue
+        VOLUME[s] = qv
         out.append((qv, s))
     out.sort(reverse=True)
     return [s for _, s in out[:TOP_N]]
@@ -193,6 +199,14 @@ def fmt_price(p):
     return f"{p:,.2f}" if p >= 1 else f"{p:.6f}".rstrip("0")
 
 
+def fmt_vol(v):
+    if v >= 1e9:
+        return f"${v / 1e9:.2f}B"
+    if v >= 1e6:
+        return f"${v / 1e6:.1f}M"
+    return f"${v / 1e3:.0f}K"
+
+
 def load_state():
     try:
         with open(STATE_FILE) as f:
@@ -210,12 +224,29 @@ def send_telegram(text):
     """Sends an HTML-formatted message (so the coin name can be a tappable link)."""
     if not (TG_TOKEN and TG_CHAT_ID):
         print("[dry-run] Telegram not configured. Message would be:\n" + text)
-        return
+        return True
     url = f"https://api.telegram.org/bot{TG_TOKEN}/sendMessage"
     body = urllib.parse.urlencode({
         "chat_id": TG_CHAT_ID, "text": text, "parse_mode": "HTML", "disable_web_page_preview": "true",
     }).encode()
-    urllib.request.urlopen(urllib.request.Request(url, data=body), timeout=20).read()
+    for attempt in range(4):
+        try:
+            urllib.request.urlopen(urllib.request.Request(url, data=body), timeout=20).read()
+            return True
+        except urllib.error.HTTPError as e:
+            if e.code == 429:  # Telegram asks us to slow down: wait as long as it says, then retry
+                try:
+                    wait = json.loads(e.read().decode()).get("parameters", {}).get("retry_after", 3)
+                except Exception:  # noqa
+                    wait = 3
+                time.sleep(min(int(wait), 30) + 1)
+                continue
+            print(f"[warn] Telegram rejected a message (HTTP {e.code})", file=sys.stderr)
+            return False
+        except Exception as e:  # noqa
+            print(f"[warn] Telegram send failed: {e}", file=sys.stderr)
+            time.sleep(2)
+    return False
 
 
 def send_in_chunks(lines, limit=3800):
@@ -325,7 +356,7 @@ def main():
         return
     symbols = get_symbols()
     print(f"Scanning {len(symbols)} pairs on {INTERVAL}...")
-    with ThreadPoolExecutor(max_workers=8) as ex:
+    with ThreadPoolExecutor(max_workers=12) as ex:
         results = [r for rs in ex.map(scan_symbol, symbols) if rs for r in rs]
     now_ms = int(time.time() * 1000)
     state = load_state()
@@ -345,44 +376,38 @@ def main():
 
     tf_code = TF_TV.get(INTERVAL, "60")
 
-    def lines(rs, icon, show_close=False):
-        out = []
-        for sym, sig, price, ref_ms, skey in rs:
-            base = sym[:-4]
-            when = ""
-            if show_close:  # candle close time of this signal (IST) and how long ago that was
-                age = max(0, (now_ms - (ref_ms + 1)) // 60000)
-                age_txt = f"{age}m ago" if age < 60 else f"{age // 60}h{age % 60:02d}m ago"
-                when = ("  · " + datetime.fromtimestamp((ref_ms + 1) / 1000, IST).strftime("%H:%M")
-                        + f" ({age_txt})")
-            out.append(f"{icon} {coin_link(base, base + '/USDT', tf_code)}  {fmt_price(price)}{when}"
-                       f"{alt_link(base, tf_code)}")
-        return out
+    def alert_text(sym, sig, price, ref_ms, kind):
+        """One message for ONE coin."""
+        base = sym[:-4]
+        icon = "🟢" if sig == "BUY" else "🔴"
+        head = f"{icon} {sig} · {coin_link(base, base + '/USDT', tf_code)} · {INTERVAL}"
+        if kind == "EARLY":
+            head = "⚡ EARLY " + head
+        info = f"Price {fmt_price(price)}"
+        if sym in VOLUME:
+            info += f" · 24h vol {fmt_vol(VOLUME[sym])}"
+        if kind == "CONFIRMED":  # candle close time of this signal (IST) and how long ago that was
+            age = max(0, (now_ms - (ref_ms + 1)) // 60000)
+            age_txt = f"{age}m ago" if age < 60 else f"{age // 60}h{age % 60:02d}m ago"
+            when = f"Candle closed {datetime.fromtimestamp((ref_ms + 1) / 1000, IST).strftime('%H:%M')} IST ({age_txt})"
+        else:
+            when = "Candle still open, not confirmed yet"
+        return f"{head}\n{info}\n{when}{alt_link(base, tf_code)}"
 
-    def section(kind, header):
-        rs = fresh[kind]
-        if not rs:
-            return []
-        show_close = kind == "CONFIRMED"
-        buys = [r for r in rs if r[1] == "BUY"]
-        sells = [r for r in rs if r[1] == "SELL"]
-        out = [header]
-        if buys:
-            out += ["BUY"] + lines(buys, "🟢", show_close)
-        if sells:
-            out += ["SELL"] + lines(sells, "🔴", show_close)
-        return out + [""]
-
-    sent_at = datetime.now(IST).strftime("%H:%M")
-    out_lines = [f"OTT {INTERVAL} alerts · sent {sent_at} IST", ""]
-    out_lines += section("EARLY", "⚡ EARLY: flipped on the candle still open (can reverse before it closes)")
-    out_lines += section("CONFIRMED", "✅ CONFIRMED: candle closed (time after each coin, IST)")
-    send_in_chunks(out_lines)
-    # only remember alerts after they were sent successfully
-    for kind in fresh:
-        for sym, sig, price, ref_ms, skey in fresh[kind]:
-            state[skey] = f"{sig}:{ref_ms}"
-    save_state(state)
+    # newest signals first, and bigger (more liquid) coins before smaller ones
+    todo = [(kind, r) for kind in ("EARLY", "CONFIRMED") for r in fresh[kind]]
+    todo.sort(key=lambda kr: (-kr[1][3], -VOLUME.get(kr[1][0], 0)))
+    failed = 0
+    for kind, (sym, sig, price, ref_ms, skey) in todo:
+        if send_telegram(alert_text(sym, sig, price, ref_ms, kind)):
+            state[skey] = f"{sig}:{ref_ms}"   # remember only alerts that were really delivered
+            save_state(state)
+        else:
+            failed += 1
+        time.sleep(0.4)                         # stay under Telegram's rate limit
+    print(f"Sent {len(todo) - failed} alert(s), {failed} failed")
+    if failed:
+        sys.exit(1)  # makes the run show a red X so you notice
 
 
 if __name__ == "__main__":
