@@ -34,4 +34,4 @@ jobs:
           TG_TOKEN: ${{ secrets.TG_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
           TOP_N: "150"
-          MIN_QUOTE_VOLUME: "5000000"
+          MIN_QUOTE_VOLUME: "2000000"
