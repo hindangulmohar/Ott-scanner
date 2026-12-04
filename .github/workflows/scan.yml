@@ -2,7 +2,6 @@ name: OTT Clean Scan
 
 on:
   schedule:
-    # Runs 5 minutes after every full hour (after 1H candle closes)
     - cron: "5 * * * *"
   workflow_dispatch:
 
@@ -21,7 +20,7 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Restore state (anti-flip memory)
+      - name: Restore state
         uses: actions/cache@v4
         with:
           path: state.json
@@ -33,5 +32,5 @@ jobs:
         env:
           TG_TOKEN: ${{ secrets.TG_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
-          TOP_N: "150"
-          MIN_QUOTE_VOLUME: "2000000"
+          TOP_N: "120"
+          MIN_QUOTE_VOLUME: "8000000"
