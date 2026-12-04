@@ -1,44 +1,37 @@
-name: OTT scan
+name: Clean Crypto OTT Scan
 
 on:
   schedule:
-    - cron: "7,37 * * * *"        # backup only. The Cloudflare timer starts the fast scans at :00 and :30
-  workflow_dispatch:          # manual run from the Actions tab
-    inputs:
-      coins:
-        description: "Optional: coins to check now, e.g. BTC ETH 4h (leave empty for the full scan)"
-        required: false
-        default: ""
+    # Run 5 minutes after every full hour (after 1H candle closes)
+    - cron: "5 * * * *"
+  workflow_dispatch:
 
 concurrency:
-  group: ott-scan
+  group: ott-clean
   cancel-in-progress: false
 
 jobs:
   scan:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 8
     steps:
       - uses: actions/checkout@v4
+
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Restore alert memory
-        if: ${{ inputs.coins == '' }}
+
+      - name: Restore state (anti-flip memory)
         uses: actions/cache@v4
         with:
           path: state.json
-          key: ott-state-${{ github.run_id }}
-          restore-keys: ott-state-
-      - name: Run scanner
-        run: python ott_scanner.py
+          key: ott-clean-${{ github.run_id }}
+          restore-keys: ott-clean-
+
+      - name: Run clean scanner
+        run: python ott_clean.py
         env:
           TG_TOKEN: ${{ secrets.TG_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
-          SCAN_COINS: ${{ inputs.coins }}
-          INTERVAL: "30m"        # candle size to scan: 15m, 30m, 1h, 2h, 4h ...
-          MAX_AGE_MIN: "60"      # still report flips up to this old, so a late run doesn't lose a signal (each alert shows its age)
-          TOP_N: "200"           # scan the 200 most traded coins
-          EARLY_ALERTS: "0"      # 0 = only signals confirmed on a closed candle (no fake breakouts)
-          MIN_QUOTE_VOLUME: "1000000"    # skip coins with less than $1M traded in the last 24h
-          EXCLUDE_COINS: "MUB,SNDKB,ANTB,CRCLB,SPCXB,MSTRB,SKHYB,SOXSB,KORUB,SNXXB"   # stock-like tokens, not cryptocurrencies
+          TOP_N: "150"
+          MIN_QUOTE_VOLUME: "5000000"
