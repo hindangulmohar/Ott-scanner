@@ -1,13 +1,13 @@
-name: Clean Crypto OTT Scan
+name: OTT Clean Scan
 
 on:
   schedule:
-    # Run 5 minutes after every full hour (after 1H candle closes)
+    # Runs 5 minutes after every full hour (after 1H candle closes)
     - cron: "5 * * * *"
   workflow_dispatch:
 
 concurrency:
-  group: ott-clean
+  group: ott-scan
   cancel-in-progress: false
 
 jobs:
@@ -25,10 +25,10 @@ jobs:
         uses: actions/cache@v4
         with:
           path: state.json
-          key: ott-clean-${{ github.run_id }}
-          restore-keys: ott-clean-
+          key: ott-state-${{ github.run_id }}
+          restore-keys: ott-state-
 
-      - name: Run clean scanner
+      - name: Run scanner
         run: python ott_scanner.py
         env:
           TG_TOKEN: ${{ secrets.TG_TOKEN }}
