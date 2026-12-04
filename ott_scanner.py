@@ -1,16 +1,15 @@
 #!/usr/bin/env python3
 """
-Clean High-Probability Crypto Scanner (OTT + Trend + Volume + TP/SL)
+Clean High-Probability Crypto Scanner (Strict Version)
 
-Rules (all must be true):
+Filters applied:
 1. OTT crossover on 1H closed candle
-2. Price is above 50-EMA for BUY / below for SELL (trend filter)
-3. Current volume > 1.3x of last 20 candles average
-4. No opposite signal for the same coin in the last 6 hours
-
-Also calculates:
-- Stop Loss  = 1.5 × ATR
-- Take Profit = 2 × Risk (1:2 Reward/Risk)
+2. Price clearly above/below 50-EMA
+3. Volume > 1.4x average
+4. ATR% must be below 9% (rejects extremely volatile low-cap coins)
+5. Minimum 24h volume $8 Million
+6. 6-hour anti-flip protection
+7. Stop Loss = 1.5 × ATR | Take Profit = 1:2 RR
 """
 
 import json
@@ -24,12 +23,13 @@ from datetime import datetime, timezone
 
 BASE = os.getenv("BINANCE_BASE", "https://data-api.binance.vision")
 INTERVAL = "1h"
-TOP_N = int(os.getenv("TOP_N", "150"))
-MIN_QUOTE_VOLUME = float(os.getenv("MIN_QUOTE_VOLUME", "5000000"))  # $5M+ only
+TOP_N = int(os.getenv("TOP_N", "120"))
+MIN_QUOTE_VOLUME = float(os.getenv("MIN_QUOTE_VOLUME", "8000000"))  # $8M+
 OTT_PERIOD = 2
 OTT_PERCENT = 1.4
 CANDLES = 300
 COOLDOWN_HOURS = 6
+MAX_ATR_PCT = 0.09          # reject if ATR > 9% of price
 STATE_FILE = "state.json"
 TG_TOKEN = os.getenv("TG_TOKEN", "")
 TG_CHAT_ID = os.getenv("TG_CHAT_ID", "")
@@ -44,7 +44,7 @@ def http_get(path, params=None, retries=3):
     last = None
     for attempt in range(retries):
         try:
-            req = urllib.request.Request(url, headers={"User-Agent": "ott-scanner/1.0"})
+            req = urllib.request.Request(url, headers={"User-Agent": "ott-scanner/2.0"})
             with urllib.request.urlopen(req, timeout=20) as r:
                 return json.loads(r.read().decode())
         except Exception as e:
@@ -143,40 +143,31 @@ def last_signal(closes, highs, lows, volumes):
     if not (buy_cross or sell_cross):
         return None
 
+    # Volume filter
     vol_avg = sum(volumes[i - 20:i]) / 20
-    if volumes[i] < 1.3 * vol_avg:
+    if volumes[i] < 1.4 * vol_avg:
         return None
 
+    # ATR% filter (very important)
+    current_atr = atr(highs, lows, closes, 14)
+    price = closes[i]
+    if current_atr <= 0 or (current_atr / price) > MAX_ATR_PCT:
+        return None
+
+    # Trend filter
     ema50 = ema(closes, 50)
     if ema50[i] is None:
         return None
 
-    price = closes[i]
-    current_atr = atr(highs, lows, closes, 14)
-    if current_atr <= 0:
-        return None
-
-    if buy_cross and price > ema50[i]:
+    if buy_cross and price > ema50[i] * 1.005:   # must be clearly above
         sl = price - (1.5 * current_atr)
         tp = price + (2 * (price - sl))
-        return {
-            "side": "BUY",
-            "price": price,
-            "sl": sl,
-            "tp": tp,
-            "atr": current_atr
-        }
+        return {"side": "BUY", "price": price, "sl": sl, "tp": tp}
 
-    if sell_cross and price < ema50[i]:
+    if sell_cross and price < ema50[i] * 0.995:  # must be clearly below
         sl = price + (1.5 * current_atr)
         tp = price - (2 * (sl - price))
-        return {
-            "side": "SELL",
-            "price": price,
-            "sl": sl,
-            "tp": tp,
-            "atr": current_atr
-        }
+        return {"side": "SELL", "price": price, "sl": sl, "tp": tp}
 
     return None
 
@@ -201,14 +192,9 @@ def get_symbols():
 
 def scan_symbol(sym):
     try:
-        kl = http_get("/api/v3/klines", {
-            "symbol": sym,
-            "interval": INTERVAL,
-            "limit": CANDLES
-        })
+        kl = http_get("/api/v3/klines", {"symbol": sym, "interval": INTERVAL, "limit": CANDLES})
         now_ms = int(time.time() * 1000)
         kl = [k for k in kl if k[6] < now_ms]
-
         if len(kl) < 80:
             return None
 
@@ -273,7 +259,7 @@ def main():
     cooldown_ms = COOLDOWN_HOURS * 3600 * 1000
 
     symbols = get_symbols()
-    print(f"Scanning {len(symbols)} liquid pairs on 1H...")
+    print(f"Scanning {len(symbols)} liquid pairs on 1H (strict mode)...")
 
     with ThreadPoolExecutor(max_workers=8) as ex:
         results = [r for r in ex.map(scan_symbol, symbols) if r]
@@ -292,13 +278,13 @@ def main():
 
         fresh.append(r)
 
-    print(f"Signals found: {len(results)} | After filters: {len(fresh)}")
+    print(f"Signals found: {len(results)} | After strict filters: {len(fresh)}")
 
     if not fresh:
         save_state(state)
         return
 
-    lines = [f"HIGH PROBABILITY CRYPTO SIGNALS\n{datetime.now(timezone.utc):%d %b %H:%M} UTC\n"]
+    lines = [f"HIGH PROBABILITY CRYPTO SIGNALS (STRICT)\n{datetime.now(timezone.utc):%d %b %H:%M} UTC\n"]
 
     for r in sorted(fresh, key=lambda x: x["close_ms"], reverse=True):
         icon = "GREEN" if r["side"] == "BUY" else "RED"
