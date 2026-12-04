@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
 """
-Clean High-Probability Crypto Scanner (OTT + 4H Trend + Volume)
+Clean High-Probability Crypto Scanner (OTT + Trend + Volume + TP/SL)
 
 Rules (all must be true):
 1. OTT crossover on 1H closed candle
-2. Price is above 4H 50-EMA for BUY / below for SELL
+2. Price is above 50-EMA for BUY / below for SELL (trend filter)
 3. Current volume > 1.3x of last 20 candles average
 4. No opposite signal for the same coin in the last 6 hours
 
-Only liquid USDT pairs are scanned.
+Also calculates:
+- Stop Loss  = 1.5 × ATR
+- Take Profit = 2 × Risk (1:2 Reward/Risk)
 """
 
 import json
@@ -42,7 +44,7 @@ def http_get(path, params=None, retries=3):
     last = None
     for attempt in range(retries):
         try:
-            req = urllib.request.Request(url, headers={"User-Agent": "ott-clean/1.0"})
+            req = urllib.request.Request(url, headers={"User-Agent": "ott-scanner/1.0"})
             with urllib.request.urlopen(req, timeout=20) as r:
                 return json.loads(r.read().decode())
         except Exception as e:
@@ -116,36 +118,66 @@ def ema(values, period):
     return out
 
 
-def last_signal(closes, volumes):
-    """Returns 'BUY', 'SELL' or None with strict filters."""
+def atr(highs, lows, closes, period=14):
+    trs = []
+    for i in range(1, len(closes)):
+        tr = max(highs[i] - lows[i],
+                 abs(highs[i] - closes[i - 1]),
+                 abs(lows[i] - closes[i - 1]))
+        trs.append(tr)
+    if len(trs) < period:
+        return 0.0
+    return sum(trs[-period:]) / period
+
+
+def last_signal(closes, highs, lows, volumes):
     if len(closes) < 80:
         return None
 
     mavg, ott = compute_ott(closes)
     i = len(closes) - 1
 
-    # Clean crossover on closed candle
     buy_cross = mavg[i] > ott[i] and mavg[i - 1] <= ott[i - 1]
     sell_cross = mavg[i] < ott[i] and mavg[i - 1] >= ott[i - 1]
 
     if not (buy_cross or sell_cross):
         return None
 
-    # Volume filter
     vol_avg = sum(volumes[i - 20:i]) / 20
     if volumes[i] < 1.3 * vol_avg:
         return None
 
-    # 4H trend filter (approximate using 1H data → 4 bars = 4H)
-    # We use 50-period EMA on 1H as proxy for higher TF bias
     ema50 = ema(closes, 50)
     if ema50[i] is None:
         return None
 
-    if buy_cross and closes[i] > ema50[i]:
-        return "BUY"
-    if sell_cross and closes[i] < ema50[i]:
-        return "SELL"
+    price = closes[i]
+    current_atr = atr(highs, lows, closes, 14)
+    if current_atr <= 0:
+        return None
+
+    if buy_cross and price > ema50[i]:
+        sl = price - (1.5 * current_atr)
+        tp = price + (2 * (price - sl))
+        return {
+            "side": "BUY",
+            "price": price,
+            "sl": sl,
+            "tp": tp,
+            "atr": current_atr
+        }
+
+    if sell_cross and price < ema50[i]:
+        sl = price + (1.5 * current_atr)
+        tp = price - (2 * (sl - price))
+        return {
+            "side": "SELL",
+            "price": price,
+            "sl": sl,
+            "tp": tp,
+            "atr": current_atr
+        }
+
     return None
 
 
@@ -169,21 +201,27 @@ def get_symbols():
 
 def scan_symbol(sym):
     try:
-        kl = http_get("/api/v3/klines", {"symbol": sym, "interval": INTERVAL, "limit": CANDLES})
+        kl = http_get("/api/v3/klines", {
+            "symbol": sym,
+            "interval": INTERVAL,
+            "limit": CANDLES
+        })
         now_ms = int(time.time() * 1000)
-        kl = [k for k in kl if k[6] < now_ms]  # only closed candles
+        kl = [k for k in kl if k[6] < now_ms]
+
         if len(kl) < 80:
             return None
+
         closes = [float(k[4]) for k in kl]
+        highs = [float(k[2]) for k in kl]
+        lows = [float(k[3]) for k in kl]
         volumes = [float(k[5]) for k in kl]
-        sig = last_signal(closes, volumes)
+
+        sig = last_signal(closes, highs, lows, volumes)
         if sig:
-            return {
-                "sym": sym,
-                "side": sig,
-                "price": closes[-1],
-                "close_ms": kl[-1][6]
-            }
+            sig["sym"] = sym
+            sig["close_ms"] = kl[-1][6]
+            return sig
     except Exception as e:
         print(f"[warn] {sym}: {e}", file=sys.stderr)
     return None
@@ -220,8 +258,12 @@ def send_telegram(text):
         return False
 
 
-def fmt_price(p):
-    return f"{p:,.2f}" if p >= 1 else f"{p:.6f}".rstrip("0")
+def fmt(p):
+    if p >= 100:
+        return f"{p:,.2f}"
+    if p >= 1:
+        return f"{p:.4f}".rstrip("0").rstrip(".")
+    return f"{p:.6f}".rstrip("0").rstrip(".")
 
 
 def main():
@@ -241,13 +283,13 @@ def main():
         sym = r["sym"]
         side = r["side"]
         prev = last.get(sym, {})
-        # Anti-flip: reject if opposite side was sent recently
+
         if prev.get("side") and prev["side"] != side:
             if now_ms - prev.get("ts", 0) < cooldown_ms:
                 continue
-        # Also reject exact same signal within cooldown
         if prev.get("side") == side and now_ms - prev.get("ts", 0) < cooldown_ms:
             continue
+
         fresh.append(r)
 
     print(f"Signals found: {len(results)} | After filters: {len(fresh)}")
@@ -256,15 +298,25 @@ def main():
         save_state(state)
         return
 
-    lines = [f"🟢 HIGH PROBABILITY CRYPTO SIGNALS  ({datetime.now(timezone.utc):%d %b %H:%M} UTC)\n"]
+    lines = [f"HIGH PROBABILITY CRYPTO SIGNALS\n{datetime.now(timezone.utc):%d %b %H:%M} UTC\n"]
+
     for r in sorted(fresh, key=lambda x: x["close_ms"], reverse=True):
-        icon = "🟢" if r["side"] == "BUY" else "🔴"
+        icon = "GREEN" if r["side"] == "BUY" else "RED"
         link = f"https://www.tradingview.com/chart/?symbol=BINANCE:{r['sym']}&interval=60"
-        lines.append(f"{icon} {r['side']}  {r['sym'][:-4]}/USDT  {fmt_price(r['price'])}\n{link}")
+
+        msg = (
+            f"{icon} {r['side']}  {r['sym'][:-4]}/USDT\n"
+            f"Entry: {fmt(r['price'])}\n"
+            f"Stop Loss: {fmt(r['sl'])}\n"
+            f"Take Profit: {fmt(r['tp'])}\n"
+            f"Risk:Reward = 1:2\n"
+            f"{link}"
+        )
+        lines.append(msg)
         last[r["sym"]] = {"side": r["side"], "ts": now_ms}
 
-    msg = "\n\n".join(lines)
-    send_telegram(msg)
+    full_msg = "\n\n".join(lines)
+    send_telegram(full_msg)
     save_state(state)
 
 
