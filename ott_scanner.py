@@ -1,15 +1,9 @@
 #!/usr/bin/env python3
 """
-Clean High-Probability Crypto Scanner (Slightly Relaxed + Heartbeat)
-
-Filters:
-1. OTT crossover on 1H closed candle
-2. Price above/below 50-EMA (slightly relaxed)
-3. Volume > 1.2x of last 20 candles average
-4. Minimum 24h volume $3 Million
-5. 6-hour anti-flip protection
-6. Stop Loss = 1.5 × ATR | Take Profit = 1:2 RR
-7. Heartbeat message every run
+Clean High-Probability Crypto Scanner
+- Time in Indian Standard Time (IST)
+- Heartbeat only once every 2 hours
+- Slightly relaxed filters
 """
 
 import json
@@ -19,7 +13,7 @@ import time
 import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 
 BASE = os.getenv("BINANCE_BASE", "https://data-api.binance.vision")
 INTERVAL = "1h"
@@ -33,6 +27,9 @@ STATE_FILE = "state.json"
 TG_TOKEN = os.getenv("TG_TOKEN", "")
 TG_CHAT_ID = os.getenv("TG_CHAT_ID", "")
 
+# Indian Standard Time
+IST = timezone(timedelta(hours=5, minutes=30))
+
 STABLES = {"USDC", "FDUSD", "TUSD", "USDP", "DAI", "BUSD", "USDE", "EUR", "AEUR", "UST", "PAXG", "XUSD", "USD1"}
 
 
@@ -43,7 +40,7 @@ def http_get(path, params=None, retries=3):
     last = None
     for attempt in range(retries):
         try:
-            req = urllib.request.Request(url, headers={"User-Agent": "ott-scanner/1.1"})
+            req = urllib.request.Request(url, headers={"User-Agent": "ott-scanner/1.2"})
             with urllib.request.urlopen(req, timeout=20) as r:
                 return json.loads(r.read().decode())
         except Exception as e:
@@ -142,7 +139,7 @@ def last_signal(closes, highs, lows, volumes):
     if not (buy_cross or sell_cross):
         return None
 
-    # Volume filter (relaxed to 1.2x)
+    # Volume filter (1.2x)
     vol_avg = sum(volumes[i - 20:i]) / 20
     if volumes[i] < 1.2 * vol_avg:
         return None
@@ -152,7 +149,7 @@ def last_signal(closes, highs, lows, volumes):
     if current_atr <= 0:
         return None
 
-    # Trend filter (slightly relaxed)
+    # Trend filter (relaxed)
     ema50 = ema(closes, 50)
     if ema50[i] is None:
         return None
@@ -160,22 +157,12 @@ def last_signal(closes, highs, lows, volumes):
     if buy_cross and price > ema50[i]:
         sl = price - (1.5 * current_atr)
         tp = price + (2 * (price - sl))
-        return {
-            "side": "BUY",
-            "price": price,
-            "sl": sl,
-            "tp": tp
-        }
+        return {"side": "BUY", "price": price, "sl": sl, "tp": tp}
 
     if sell_cross and price < ema50[i]:
         sl = price + (1.5 * current_atr)
         tp = price - (2 * (sl - price))
-        return {
-            "side": "SELL",
-            "price": price,
-            "sl": sl,
-            "tp": tp
-        }
+        return {"side": "SELL", "price": price, "sl": sl, "tp": tp}
 
     return None
 
@@ -231,7 +218,7 @@ def load_state():
         with open(STATE_FILE) as f:
             return json.load(f)
     except Exception:
-        return {"last": {}}
+        return {"last": {}, "last_heartbeat": 0}
 
 
 def save_state(state):
@@ -293,15 +280,21 @@ def main():
 
     print(f"Signals found: {len(results)} | After filters: {len(fresh)}")
 
-    # Heartbeat - so you know the bot is alive
-    heartbeat = f"OTT Scanner alive | {datetime.now(timezone.utc):%d %b %H:%M} UTC | New signals: {len(fresh)}"
-    send_telegram(heartbeat)
+    # Current time in IST
+    now_ist = datetime.now(IST).strftime("%d %b %I:%M %p IST")
+
+    # Heartbeat only once every 2 hours
+    last_hb = state.get("last_heartbeat", 0)
+    if now_ms - last_hb > 2 * 3600 * 1000:
+        heartbeat = f"OTT Scanner alive | {now_ist} | New signals: {len(fresh)}"
+        send_telegram(heartbeat)
+        state["last_heartbeat"] = now_ms
 
     if not fresh:
         save_state(state)
         return
 
-    lines = [f"HIGH PROBABILITY CRYPTO SIGNALS\n{datetime.now(timezone.utc):%d %b %H:%M} UTC\n"]
+    lines = [f"HIGH PROBABILITY CRYPTO SIGNALS\n{now_ist}\n"]
 
     for r in sorted(fresh, key=lambda x: x["close_ms"], reverse=True):
         icon = "GREEN" if r["side"] == "BUY" else "RED"
