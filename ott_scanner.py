@@ -1,9 +1,16 @@
 #!/usr/bin/env python3
 """
-Clean High-Probability Crypto Scanner
-- Time in Indian Standard Time (IST)
-- Heartbeat only once every 2 hours
-- Slightly relaxed filters
+Volume Spike + Momentum Scanner
+Designed to catch early strong moves.
+
+Logic:
+- 30-minute timeframe
+- Strong volume spike (2.8x average)
+- Clear upward price momentum
+- Minimum liquidity filter
+- Anti-spam protection
+- Time in IST
+- Heartbeat every 2 hours
 """
 
 import json
@@ -16,18 +23,15 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone, timedelta
 
 BASE = os.getenv("BINANCE_BASE", "https://data-api.binance.vision")
-INTERVAL = "1h"
-TOP_N = int(os.getenv("TOP_N", "150"))
-MIN_QUOTE_VOLUME = float(os.getenv("MIN_QUOTE_VOLUME", "3000000"))  # $3M+
-OTT_PERIOD = 2
-OTT_PERCENT = 1.4
-CANDLES = 300
-COOLDOWN_HOURS = 6
+INTERVAL = "30m"
+TOP_N = int(os.getenv("TOP_N", "180"))
+MIN_QUOTE_VOLUME = float(os.getenv("MIN_QUOTE_VOLUME", "2500000"))  # $2.5M+
+CANDLES = 100
+COOLDOWN_HOURS = 4
 STATE_FILE = "state.json"
 TG_TOKEN = os.getenv("TG_TOKEN", "")
 TG_CHAT_ID = os.getenv("TG_CHAT_ID", "")
 
-# Indian Standard Time
 IST = timezone(timedelta(hours=5, minutes=30))
 
 STABLES = {"USDC", "FDUSD", "TUSD", "USDP", "DAI", "BUSD", "USDE", "EUR", "AEUR", "UST", "PAXG", "XUSD", "USD1"}
@@ -40,131 +44,13 @@ def http_get(path, params=None, retries=3):
     last = None
     for attempt in range(retries):
         try:
-            req = urllib.request.Request(url, headers={"User-Agent": "ott-scanner/1.2"})
+            req = urllib.request.Request(url, headers={"User-Agent": "volume-scanner/1.0"})
             with urllib.request.urlopen(req, timeout=20) as r:
                 return json.loads(r.read().decode())
         except Exception as e:
             last = e
-            time.sleep(1.5 * (attempt + 1))
+            time.sleep(1.4 * (attempt + 1))
     raise last
-
-
-def compute_ott(closes, period=OTT_PERIOD, percent=OTT_PERCENT):
-    n = len(closes)
-    valpha = 2.0 / (period + 1)
-    vud = [0.0] * n
-    vdd = [0.0] * n
-    for i in range(1, n):
-        d = closes[i] - closes[i - 1]
-        vud[i] = d if d > 0 else 0.0
-        vdd[i] = -d if d < 0 else 0.0
-
-    mavg = [0.0] * n
-    for i in range(n):
-        if i >= 8:
-            ud = sum(vud[i - 8:i + 1])
-            dd = sum(vdd[i - 8:i + 1])
-            cmo = (ud - dd) / (ud + dd) if (ud + dd) != 0 else 0.0
-        else:
-            cmo = 0.0
-        a = valpha * abs(cmo)
-        prev = mavg[i - 1] if i > 0 else 0.0
-        mavg[i] = a * closes[i] + (1 - a) * prev
-
-    long_stop = [0.0] * n
-    short_stop = [0.0] * n
-    direction = [1] * n
-    ott = [0.0] * n
-
-    for i in range(n):
-        fark = mavg[i] * percent * 0.01
-        ls = mavg[i] - fark
-        ss = mavg[i] + fark
-        if i > 0:
-            ls_prev = long_stop[i - 1]
-            ss_prev = short_stop[i - 1]
-            if mavg[i] > ls_prev:
-                ls = max(ls, ls_prev)
-            if mavg[i] < ss_prev:
-                ss = min(ss, ss_prev)
-            d = direction[i - 1]
-            if d == -1 and mavg[i] > ss_prev:
-                d = 1
-            elif d == 1 and mavg[i] < ls_prev:
-                d = -1
-            direction[i] = d
-        long_stop[i] = ls
-        short_stop[i] = ss
-        mt = ls if direction[i] == 1 else ss
-        if mavg[i] > mt:
-            ott[i] = mt * (200 + percent) / 200
-        else:
-            ott[i] = mt * (200 - percent) / 200
-    return mavg, ott
-
-
-def ema(values, period):
-    if len(values) < period:
-        return [None] * len(values)
-    k = 2 / (period + 1)
-    out = [None] * len(values)
-    out[period - 1] = sum(values[:period]) / period
-    for i in range(period, len(values)):
-        out[i] = values[i] * k + out[i - 1] * (1 - k)
-    return out
-
-
-def atr(highs, lows, closes, period=14):
-    trs = []
-    for i in range(1, len(closes)):
-        tr = max(highs[i] - lows[i],
-                 abs(highs[i] - closes[i - 1]),
-                 abs(lows[i] - closes[i - 1]))
-        trs.append(tr)
-    if len(trs) < period:
-        return 0.0
-    return sum(trs[-period:]) / period
-
-
-def last_signal(closes, highs, lows, volumes):
-    if len(closes) < 80:
-        return None
-
-    mavg, ott = compute_ott(closes)
-    i = len(closes) - 1
-
-    buy_cross = mavg[i] > ott[i] and mavg[i - 1] <= ott[i - 1]
-    sell_cross = mavg[i] < ott[i] and mavg[i - 1] >= ott[i - 1]
-
-    if not (buy_cross or sell_cross):
-        return None
-
-    # Volume filter (1.2x)
-    vol_avg = sum(volumes[i - 20:i]) / 20
-    if volumes[i] < 1.2 * vol_avg:
-        return None
-
-    current_atr = atr(highs, lows, closes, 14)
-    price = closes[i]
-    if current_atr <= 0:
-        return None
-
-    # Trend filter (relaxed)
-    ema50 = ema(closes, 50)
-    if ema50[i] is None:
-        return None
-
-    if buy_cross and price > ema50[i]:
-        sl = price - (1.5 * current_atr)
-        tp = price + (2 * (price - sl))
-        return {"side": "BUY", "price": price, "sl": sl, "tp": tp}
-
-    if sell_cross and price < ema50[i]:
-        sl = price + (1.5 * current_atr)
-        tp = price - (2 * (sl - price))
-        return {"side": "SELL", "price": price, "sl": sl, "tp": tp}
-
-    return None
 
 
 def get_symbols():
@@ -185,6 +71,72 @@ def get_symbols():
     return [s for _, s in out[:TOP_N]]
 
 
+def check_momentum(klines):
+    """
+    Returns signal dict if strong volume + momentum is detected on the last closed candle.
+    """
+    if len(klines) < 30:
+        return None
+
+    # Only closed candles
+    now_ms = int(time.time() * 1000)
+    kl = [k for k in klines if k[6] < now_ms]
+    if len(kl) < 30:
+        return None
+
+    closes = [float(k[4]) for k in kl]
+    volumes = [float(k[5]) for k in kl]
+    highs = [float(k[2]) for k in kl]
+    lows = [float(k[3]) for k in kl]
+
+    i = len(closes) - 1
+
+    # Volume spike
+    vol_avg = sum(volumes[i-20:i]) / 20
+    if vol_avg <= 0:
+        return None
+
+    current_vol = volumes[i]
+    vol_ratio = current_vol / vol_avg
+
+    if vol_ratio < 2.8:          # Strong volume required
+        return None
+
+    # Price momentum (last 1-3 candles)
+    change_1 = (closes[i] - closes[i-1]) / closes[i-1] * 100
+    change_3 = (closes[i] - closes[i-3]) / closes[i-3] * 100
+
+    # Must show clear upward momentum
+    if change_1 < 1.8 and change_3 < 3.5:
+        return None
+
+    # Avoid buying extreme extensions in one candle
+    if change_1 > 12:
+        return None
+
+    price = closes[i]
+    recent_high = max(highs[i-8:i+1])
+    recent_low = min(lows[i-8:i+1])
+
+    # Simple stop and target
+    sl = price - (price - recent_low) * 0.7
+    risk = price - sl
+    if risk <= 0:
+        return None
+    tp = price + risk * 2.2          # roughly 1:2.2
+
+    return {
+        "side": "BUY",
+        "price": price,
+        "sl": sl,
+        "tp": tp,
+        "vol_ratio": vol_ratio,
+        "change_1": change_1,
+        "change_3": change_3,
+        "close_ms": kl[i][6]
+    }
+
+
 def scan_symbol(sym):
     try:
         kl = http_get("/api/v3/klines", {
@@ -192,21 +144,9 @@ def scan_symbol(sym):
             "interval": INTERVAL,
             "limit": CANDLES
         })
-        now_ms = int(time.time() * 1000)
-        kl = [k for k in kl if k[6] < now_ms]
-
-        if len(kl) < 80:
-            return None
-
-        closes = [float(k[4]) for k in kl]
-        highs = [float(k[2]) for k in kl]
-        lows = [float(k[3]) for k in kl]
-        volumes = [float(k[5]) for k in kl]
-
-        sig = last_signal(closes, highs, lows, volumes)
+        sig = check_momentum(kl)
         if sig:
             sig["sym"] = sym
-            sig["close_ms"] = kl[-1][6]
             return sig
     except Exception as e:
         print(f"[warn] {sym}: {e}", file=sys.stderr)
@@ -259,57 +199,47 @@ def main():
     cooldown_ms = COOLDOWN_HOURS * 3600 * 1000
 
     symbols = get_symbols()
-    print(f"Scanning {len(symbols)} liquid pairs on 1H...")
+    print(f"Scanning {len(symbols)} pairs on 30m (Volume Momentum)...")
 
-    with ThreadPoolExecutor(max_workers=8) as ex:
+    with ThreadPoolExecutor(max_workers=10) as ex:
         results = [r for r in ex.map(scan_symbol, symbols) if r]
 
     fresh = []
     for r in results:
         sym = r["sym"]
-        side = r["side"]
         prev = last.get(sym, {})
-
-        if prev.get("side") and prev["side"] != side:
-            if now_ms - prev.get("ts", 0) < cooldown_ms:
-                continue
-        if prev.get("side") == side and now_ms - prev.get("ts", 0) < cooldown_ms:
+        if now_ms - prev.get("ts", 0) < cooldown_ms:
             continue
-
         fresh.append(r)
 
-    print(f"Signals found: {len(results)} | After filters: {len(fresh)}")
+    print(f"Raw signals: {len(results)} | After cooldown: {len(fresh)}")
 
-    # Current time in IST
     now_ist = datetime.now(IST).strftime("%d %b %I:%M %p IST")
 
-    # Heartbeat only once every 2 hours
+    # Heartbeat every 2 hours
     last_hb = state.get("last_heartbeat", 0)
     if now_ms - last_hb > 2 * 3600 * 1000:
-        heartbeat = f"OTT Scanner alive | {now_ist} | New signals: {len(fresh)}"
-        send_telegram(heartbeat)
+        send_telegram(f"Volume Scanner alive | {now_ist} | New signals: {len(fresh)}")
         state["last_heartbeat"] = now_ms
 
     if not fresh:
         save_state(state)
         return
 
-    lines = [f"HIGH PROBABILITY CRYPTO SIGNALS\n{now_ist}\n"]
+    lines = [f"VOLUME MOMENTUM SIGNALS\n{now_ist}\n"]
 
-    for r in sorted(fresh, key=lambda x: x["close_ms"], reverse=True):
-        icon = "GREEN" if r["side"] == "BUY" else "RED"
-        link = f"https://www.tradingview.com/chart/?symbol=BINANCE:{r['sym']}&interval=60"
-
+    for r in sorted(fresh, key=lambda x: x["vol_ratio"], reverse=True):
+        link = f"https://www.tradingview.com/chart/?symbol=BINANCE:{r['sym']}&interval=30"
         msg = (
-            f"{icon} {r['side']}  {r['sym'][:-4]}/USDT\n"
+            f"GREEN BUY  {r['sym'][:-4]}/USDT\n"
             f"Entry: {fmt(r['price'])}\n"
             f"Stop Loss: {fmt(r['sl'])}\n"
             f"Take Profit: {fmt(r['tp'])}\n"
-            f"Risk:Reward = 1:2\n"
+            f"Volume: {r['vol_ratio']:.1f}x | 1h change: {r['change_1']:.1f}%\n"
             f"{link}"
         )
         lines.append(msg)
-        last[r["sym"]] = {"side": r["side"], "ts": now_ms}
+        last[r["sym"]] = {"ts": now_ms}
 
     full_msg = "\n\n".join(lines)
     send_telegram(full_msg)
