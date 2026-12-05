@@ -1,8 +1,9 @@
-name: OTT Clean Scan
+name: Volume Momentum Scan
 
 on:
   schedule:
-    - cron: "5 * * * *"
+    # Every 30 minutes
+    - cron: "3,33 * * * *"
   workflow_dispatch:
 
 concurrency:
@@ -24,13 +25,13 @@ jobs:
         uses: actions/cache@v4
         with:
           path: state.json
-          key: ott-state-${{ github.run_id }}
-          restore-keys: ott-state-
+          key: volume-state-${{ github.run_id }}
+          restore-keys: volume-state-
 
       - name: Run scanner
         run: python ott_scanner.py
         env:
           TG_TOKEN: ${{ secrets.TG_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
-          TOP_N: "150"
-          MIN_QUOTE_VOLUME: "3000000"
+          TOP_N: "180"
+          MIN_QUOTE_VOLUME: "2500000"
