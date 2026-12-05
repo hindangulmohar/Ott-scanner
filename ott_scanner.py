@@ -1,16 +1,7 @@
 #!/usr/bin/env python3
 """
 Volume Spike + Momentum Scanner
-Designed to catch early strong moves.
-
-Logic:
-- 30-minute timeframe
-- Strong volume spike (2.8x average)
-- Clear upward price momentum
-- Minimum liquidity filter
-- Anti-spam protection
-- Time in IST
-- Heartbeat every 2 hours
+With improved Telegram messages + Inline Buttons
 """
 
 import json
@@ -25,7 +16,7 @@ from datetime import datetime, timezone, timedelta
 BASE = os.getenv("BINANCE_BASE", "https://data-api.binance.vision")
 INTERVAL = "30m"
 TOP_N = int(os.getenv("TOP_N", "180"))
-MIN_QUOTE_VOLUME = float(os.getenv("MIN_QUOTE_VOLUME", "2500000"))  # $2.5M+
+MIN_QUOTE_VOLUME = float(os.getenv("MIN_QUOTE_VOLUME", "2500000"))
 CANDLES = 100
 COOLDOWN_HOURS = 4
 STATE_FILE = "state.json"
@@ -44,7 +35,7 @@ def http_get(path, params=None, retries=3):
     last = None
     for attempt in range(retries):
         try:
-            req = urllib.request.Request(url, headers={"User-Agent": "volume-scanner/1.0"})
+            req = urllib.request.Request(url, headers={"User-Agent": "volume-scanner/1.1"})
             with urllib.request.urlopen(req, timeout=20) as r:
                 return json.loads(r.read().decode())
         except Exception as e:
@@ -72,13 +63,9 @@ def get_symbols():
 
 
 def check_momentum(klines):
-    """
-    Returns signal dict if strong volume + momentum is detected on the last closed candle.
-    """
     if len(klines) < 30:
         return None
 
-    # Only closed candles
     now_ms = int(time.time() * 1000)
     kl = [k for k in klines if k[6] < now_ms]
     if len(kl) < 30:
@@ -91,7 +78,6 @@ def check_momentum(klines):
 
     i = len(closes) - 1
 
-    # Volume spike
     vol_avg = sum(volumes[i-20:i]) / 20
     if vol_avg <= 0:
         return None
@@ -99,31 +85,26 @@ def check_momentum(klines):
     current_vol = volumes[i]
     vol_ratio = current_vol / vol_avg
 
-    if vol_ratio < 2.8:          # Strong volume required
+    if vol_ratio < 2.8:
         return None
 
-    # Price momentum (last 1-3 candles)
     change_1 = (closes[i] - closes[i-1]) / closes[i-1] * 100
     change_3 = (closes[i] - closes[i-3]) / closes[i-3] * 100
 
-    # Must show clear upward momentum
     if change_1 < 1.8 and change_3 < 3.5:
         return None
 
-    # Avoid buying extreme extensions in one candle
     if change_1 > 12:
         return None
 
     price = closes[i]
-    recent_high = max(highs[i-8:i+1])
     recent_low = min(lows[i-8:i+1])
 
-    # Simple stop and target
     sl = price - (price - recent_low) * 0.7
     risk = price - sl
     if risk <= 0:
         return None
-    tp = price + risk * 2.2          # roughly 1:2.2
+    tp = price + risk * 2.2
 
     return {
         "side": "BUY",
@@ -166,18 +147,28 @@ def save_state(state):
         json.dump(state, f)
 
 
-def send_telegram(text):
+def send_telegram(text, buttons=None):
     if not (TG_TOKEN and TG_CHAT_ID):
         print("[dry-run]\n" + text)
         return True
-    url = f"https://api.telegram.org/bot{TG_TOKEN}/sendMessage"
-    body = urllib.parse.urlencode({
+
+    payload = {
         "chat_id": TG_CHAT_ID,
         "text": text,
-        "disable_web_page_preview": "true"
-    }).encode()
+        "parse_mode": "HTML",
+        "disable_web_page_preview": True
+    }
+
+    if buttons:
+        payload["reply_markup"] = json.dumps({
+            "inline_keyboard": buttons
+        })
+
+    data = urllib.parse.urlencode(payload).encode()
+    url = f"https://api.telegram.org/bot{TG_TOKEN}/sendMessage"
+
     try:
-        urllib.request.urlopen(urllib.request.Request(url, data=body), timeout=20).read()
+        urllib.request.urlopen(urllib.request.Request(url, data=data), timeout=20).read()
         return True
     except Exception as e:
         print(f"[warn] Telegram: {e}", file=sys.stderr)
@@ -199,7 +190,7 @@ def main():
     cooldown_ms = COOLDOWN_HOURS * 3600 * 1000
 
     symbols = get_symbols()
-    print(f"Scanning {len(symbols)} pairs on 30m (Volume Momentum)...")
+    print(f"Scanning {len(symbols)} pairs on 30m...")
 
     with ThreadPoolExecutor(max_workers=10) as ex:
         results = [r for r in ex.map(scan_symbol, symbols) if r]
@@ -226,23 +217,32 @@ def main():
         save_state(state)
         return
 
-    lines = [f"VOLUME MOMENTUM SIGNALS\n{now_ist}\n"]
-
     for r in sorted(fresh, key=lambda x: x["vol_ratio"], reverse=True):
-        link = f"https://www.tradingview.com/chart/?symbol=BINANCE:{r['sym']}&interval=30"
-        msg = (
-            f"GREEN BUY  {r['sym'][:-4]}/USDT\n"
-            f"Entry: {fmt(r['price'])}\n"
-            f"Stop Loss: {fmt(r['sl'])}\n"
-            f"Take Profit: {fmt(r['tp'])}\n"
-            f"Volume: {r['vol_ratio']:.1f}x | 1h change: {r['change_1']:.1f}%\n"
-            f"{link}"
-        )
-        lines.append(msg)
-        last[r["sym"]] = {"ts": now_ms}
+        sym = r["sym"]
+        chart_link = f"https://www.tradingview.com/chart/?symbol=BINANCE:{sym}&interval=30"
+        binance_link = f"https://www.binance.com/en/trade/{sym}"
 
-    full_msg = "\n\n".join(lines)
-    send_telegram(full_msg)
+        text = (
+            f"<b>GREEN BUY</b>  {sym[:-4]}/USDT\n\n"
+            f"Entry: <b>{fmt(r['price'])}</b>\n"
+            f"Stop Loss: {fmt(r['sl'])}\n"
+            f"Take Profit: {fmt(r['tp'])}\n\n"
+            f"Volume: {r['vol_ratio']:.1f}x\n"
+            f"1 Candle Change: {r['change_1']:.1f}%\n"
+            f"Time: {now_ist}"
+        )
+
+        buttons = [
+            [
+                {"text": "View Chart", "url": chart_link},
+                {"text": "Binance", "url": binance_link}
+            ]
+        ]
+
+        send_telegram(text, buttons)
+        last[sym] = {"ts": now_ms}
+        time.sleep(0.4)
+
     save_state(state)
 
 
