@@ -2,11 +2,12 @@ name: Volume Momentum Scan
 
 on:
   schedule:
-    - cron: "3,33 * * * *"
-  workflow_dispatch:
+    # every 15 min, just after each 15m candle closes
+    - cron: "2,17,32,47 * * * *"
+  workflow_dispatch:   # run manually from the Actions tab anytime (full scan)
 
 concurrency:
-  group: ott-scan
+  group: volume-scan
   cancel-in-progress: false
 
 jobs:
@@ -32,5 +33,7 @@ jobs:
         env:
           TG_TOKEN: ${{ secrets.TG_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+          INTERVAL: "15m"
           TOP_N: "180"
           MIN_QUOTE_VOLUME: "2500000"
+          MIN_SCORE: "65"
