@@ -1,4 +1,9 @@
 {
+  "HBARUSDT": {
+    "bar_close_time": 1796587199999,
+    "score": 73.2,
+    "side": "SHORT"
+  },
   "__meta__": {
     "last_heartbeat": 1796576293786
   }
