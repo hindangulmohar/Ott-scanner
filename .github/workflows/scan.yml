@@ -2,8 +2,8 @@ name: ott-scanner
 
 on:
   schedule:
-    # every 15 minutes, a few minutes after the hour so the 1h candle has closed
-    - cron: "4,19,34,49 * * * *"
+    # every 30 minutes, 3 minutes after each 30m candle closes (IST = UTC+5:30)
+    - cron: "3,33 * * * *"
     # daily movers digest at 03:30 UTC = 09:00 IST
     - cron: "30 3 * * *"
   workflow_dispatch:
