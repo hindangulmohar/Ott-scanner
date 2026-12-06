@@ -2,9 +2,13 @@
 """
 Ott-scanner: major-move scanner for the top N USDT pairs on Binance.
 
-Goals: catch the START of large directional moves, never act on a forming candle,
-never emit buy-then-sell for the same pair a bar apart, and push each signal to
-Telegram with entry / stop / 1:3 target.
+Runs on 30-minute closed candles with a 4h trend filter, three entry engines:
+  breakout   - 20-bar range break with volume and ADX confirmation
+  ema_cross  - fresh EMA9/EMA20 cross on Close with volume and trend agreement
+  momentum   - volume spike + price momentum, the faster earlier catch
+Never acts on a forming candle, never emits buy-then-sell for the same pair a bar
+apart, and pushes each signal to Telegram with entry / stop / 1:3 target.
+Every time in the message is India Standard Time.
 
 Standard library only. Public market data, no API keys.
 """
@@ -19,8 +23,25 @@ from concurrent.futures import ThreadPoolExecutor
 import urllib.error
 import urllib.parse
 import urllib.request
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
+
+IST = timezone(timedelta(hours=5, minutes=30))
+
+
+def ist_str(ms: int | None = None, fmt: str = "%d %b %H:%M") -> str:
+    """Format a millisecond timestamp in India Standard Time."""
+    if ms is None:
+        ms = int(time.time() * 1000)
+    return datetime.fromtimestamp(ms / 1000, IST).strftime(fmt) + " IST"
+
+
+INTERVAL_MINUTES = {"1m": 1, "3m": 3, "5m": 5, "15m": 15, "30m": 30, "1h": 60,
+                    "2h": 120, "4h": 240, "6h": 360, "8h": 480, "12h": 720, "1d": 1440}
+
+
+def interval_ms(interval: str) -> int:
+    return INTERVAL_MINUTES.get(interval, 60) * 60_000
 
 DEFAULT_BASE = "https://data-api.binance.vision"  # public market data mirror, no API key
 STABLE_BASES = {
@@ -33,9 +54,16 @@ LEVERAGED_MARKERS = ("UP", "DOWN", "BULL", "BEAR", "3L", "3S", "5L", "5S")
 DEFAULT_CONFIG = {
     "base_url": DEFAULT_BASE,
     "universe_size": 200,
-    "signal_interval": "1h",
-    "trend_interval": "4h",
-    "donchian_bars": 20,
+    "signal_interval": "30m",  # the candle a signal fires on
+    "trend_interval": "4h",    # higher-timeframe filter
+    "min_quote_volume": 2_500_000,  # ignore pairs under $2.5M daily volume
+    "donchian_bars": 14,           # 14 beats 20 in the 40-day replay
+    "strong_close_min": 0.7,       # close must sit in the top 30% of the candle (long)
+    "extension_ema": 9,
+    "extension_atr": 1.2,          # further than this from EMA9 costs score
+    "extension_penalty": 10.0,
+    "fresh_break_bonus": 12.0,
+    "stale_break_penalty": 6.0,
     "volume_multiple": 2.0,
     "volume_lookback": 20,
     "adx_min": 24.0,
@@ -50,13 +78,22 @@ DEFAULT_CONFIG = {
     "ema_cross_slow": 20,
     "ema_cross_mode": "score",  # score | confirm | off
     "ema_cross_fresh_bars": 4,
-    "ema_cross_weight": 12,
+    "ema_cross_weight": 18,        # freshness now matters more than before
     "ema_cross_entry": True,
     "ema_cross_entry_volume": 1.5,
     "ema_cross_entry_adx": 20.0,
+    "momentum_entry": True,
+    "momentum_volume_multiple": 2.8,
+    "momentum_change_1": 1.8,       # % move in the signal candle
+    "momentum_change_3": 3.5,       # % move over the last 3 candles
+    "momentum_max_change_1": 12.0,  # skip candles already extended (no chasing)
+    "momentum_adx_min": 20.0,
+    "momentum_stop_fraction": 0.7,  # stop = this share of the 8-bar swing
+    "momentum_max_stop_atr": 2.5,   # never risk more than this many ATR
     "score_floor": 72,
     "cooldown_bars": 8,
     "same_side_bars": 24,
+    "heartbeat_hours": 6,  # 'scanner alive' note; 0 turns it off
     "partial_at_r": 2.0,
     "leverage_used": 10,
     "workers": 8,
@@ -251,6 +288,36 @@ def rolling_min(values, n: int, i: int):
     return None if i - n < 0 else min(values[i - n:i])
 
 
+def close_position(bar) -> float:
+    """Where the candle closed inside its own range: 0 = at the low, 1 = at the high."""
+    rng = bar["high"] - bar["low"]
+    return 0.5 if rng <= 0 else (bar["close"] - bar["low"]) / rng
+
+
+def strong_close(bar, side: str, cfg: dict) -> bool:
+    """Reject weak closes: a real breakout candle finishes near its extreme."""
+    pos = close_position(bar)
+    if side == "LONG":
+        return pos >= cfg["strong_close_min"]
+    return pos <= 1.0 - cfg["strong_close_min"]
+
+
+def extension_score(close: float, closes, i: int, atr_value, cfg: dict):
+    """How far price sits from the EMA as a multiple of ATR, and the score cost."""
+    n = int(cfg.get("extension_ema", 9))
+    if atr_value is None or atr_value <= 0 or i < n:
+        return None, 0.0
+    e = ema(closes, n)[i]
+    if e is None:
+        return None, 0.0
+    ext = abs(close - e) / atr_value
+    limit = float(cfg.get("extension_atr", 1.2))
+    if ext <= limit:
+        return ext, 0.0
+    cost = min(float(cfg.get("extension_penalty", 10.0)), (ext - limit) * 8.0)
+    return ext, cost
+
+
 # ------------------------------------------------------------------------- strategy
 
 
@@ -317,6 +384,8 @@ def signal_at(c1h, c4h, i: int, cfg: dict):
         return None
     if ax < cfg["adx_min"]:
         return None
+    if not strong_close(bar, side, cfg):
+        return None
 
     score = 0.0
     reasons = []
@@ -337,6 +406,19 @@ def signal_at(c1h, c4h, i: int, cfg: dict):
             reasons.append("range was compressed before the break")
     score += min(15.0, regime_strength * 300.0)
     reasons.append("4h trend %s (EMA%d vs EMA%d)" % (regime, cfg["ema_fast"], cfg["ema_slow"]))
+    prev_bar = c1h[i - 1] if i >= 1 else None
+    first_break = bool(prev_bar) and (
+        (prev_bar["close"] <= hh) if side == "LONG" else (prev_bar["close"] >= ll))
+    if first_break:
+        score += cfg["fresh_break_bonus"]
+        reasons.append("first close beyond the %d-bar range" % dc)
+    else:
+        score -= cfg["stale_break_penalty"]
+        reasons.append("range already broken on an earlier candle")
+    ext, ext_cost = extension_score(close, closes, i, a, cfg)
+    if ext is not None:
+        reasons.append("%.2f ATR from EMA%d" % (ext, int(cfg.get("extension_ema", 9))))
+    score -= ext_cost
     if xc is not None:
         since = xc["bars_since_cross"]
         if since <= cfg["ema_cross_fresh_bars"]:
@@ -437,6 +519,12 @@ def cross_signal_at(c1h, c4h, i: int, cfg: dict):
     reasons.append("ADX %.0f" % ax)
     score += min(10.0, abs(xc["gap_pct"]) * 4.0)
     reasons.append("EMA gap %.2f%%" % xc["gap_pct"])
+    if not strong_close(bar, side, cfg):
+        return None
+    ext, ext_cost = extension_score(bar["close"], closes, i, a, cfg)
+    if ext is not None:
+        reasons.append("%.2f ATR from EMA%d" % (ext, int(cfg.get("extension_ema", 9))))
+    score -= ext_cost
     reasons.append("4h trend %s (EMA%d vs EMA%d)"
                    % (regime, cfg["ema_fast"], cfg["ema_slow"]))
     score = round(min(100.0, score), 1)
@@ -468,6 +556,119 @@ def cross_signal_at(c1h, c4h, i: int, cfg: dict):
     }
 
 
+def momentum_signal_at(c1h, c4h, i: int, cfg: dict):
+    """Volume-spike + momentum entry: the fast, early catch.
+
+    Fires when a closed candle prints at least momentum_volume_multiple times the
+    20-bar average volume and the move is real (1-candle or 3-candle change above
+    the threshold), while refusing candles that are already stretched. The 4h
+    EMA50/200 trend has to point the same way. Stop sits inside the 8-bar swing,
+    capped at momentum_max_stop_atr, target at the 1:3 reward.
+    """
+    if not cfg.get("momentum_entry", True):
+        return None
+    vlb = cfg["volume_lookback"]
+    if i < max(vlb + 3, 12, cfg["ema_slow"] + 1, 30):
+        return None
+
+    bar = c1h[i]
+    closes = [c["close"] for c in c1h]
+    vols = [c["volume"] for c in c1h]
+    highs = [c["high"] for c in c1h]
+    lows = [c["low"] for c in c1h]
+
+    vol_avg = sum(vols[i - vlb:i]) / vlb
+    if vol_avg <= 0:
+        return None
+    vol_mult = bar["volume"] / vol_avg
+    if vol_mult < cfg["momentum_volume_multiple"]:
+        return None
+
+    change_1 = (closes[i] - closes[i - 1]) / closes[i - 1] * 100
+    change_3 = (closes[i] - closes[i - 3]) / closes[i - 3] * 100
+    up = change_1 >= cfg["momentum_change_1"] or change_3 >= cfg["momentum_change_3"]
+    down = change_1 <= -cfg["momentum_change_1"] or change_3 <= -cfg["momentum_change_3"]
+    if up == down:  # neither, or both (a violent V) - skip
+        return None
+    if abs(change_1) > cfg["momentum_max_change_1"]:
+        return None  # one candle already ran the whole move
+    side = "LONG" if up else "SHORT"
+
+    regime_bars = [c for c in c4h if c["close_time"] <= bar["close_time"]]
+    if len(regime_bars) < cfg["ema_slow"] + 1:
+        return None
+    closes4 = [c["close"] for c in regime_bars]
+    ef, es = ema(closes4, cfg["ema_fast"]), ema(closes4, cfg["ema_slow"])
+    if ef[-1] is None or es[-1] is None:
+        return None
+    regime = "up" if ef[-1] > es[-1] else "down"
+    if (side == "LONG" and regime != "up") or (side == "SHORT" and regime != "down"):
+        return None
+    regime_strength = abs(ef[-1] - es[-1]) / es[-1]
+
+    a = atr(c1h, cfg["atr_len"])[i]
+    ax = adx_series(c1h, cfg["adx_len"])[i]
+    if a is None or a <= 0 or ax is None or ax < cfg["momentum_adx_min"]:
+        return None
+    if not strong_close(bar, side, cfg):
+        return None
+
+    price = closes[i]
+    swing = 8
+    recent_low = min(lows[i - swing:i + 1])
+    recent_high = max(highs[i - swing:i + 1])
+    if side == "LONG":
+        stop_dist = (price - recent_low) * cfg["momentum_stop_fraction"]
+    else:
+        stop_dist = (recent_high - price) * cfg["momentum_stop_fraction"]
+    if stop_dist <= 0:
+        return None
+    stop_dist = min(stop_dist, cfg["momentum_max_stop_atr"] * a)
+    if stop_dist <= 0:
+        return None
+    if side == "LONG":
+        stop = price - stop_dist
+        target = price + stop_dist * cfg["reward_risk"]
+    else:
+        stop = price + stop_dist
+        target = price - stop_dist * cfg["reward_risk"]
+
+    score = 52.0
+    score += min(20.0, (vol_mult - cfg["momentum_volume_multiple"]) * 10.0 + 6.0)
+    score += min(12.0, max(0.0, ax - cfg["momentum_adx_min"]) * 0.6)
+    score += min(10.0, abs(change_1) * 1.0)
+    score += min(6.0, regime_strength * 200.0)
+
+    reasons = [
+        "volume %.1fx the 20-candle average" % vol_mult,
+        "move %.1f%% this candle, %.1f%% over 3 candles" % (change_1, change_3),
+        "ADX %.0f" % ax,
+        "4h trend %s (EMA%d vs EMA%d)" % (regime, cfg["ema_fast"], cfg["ema_slow"]),
+        "stop tucked inside the %d-candle swing" % swing,
+    ]
+    ext, ext_cost = extension_score(price, closes, i, a, cfg)
+    if ext is not None:
+        reasons.append("%.2f ATR from EMA%d" % (ext, int(cfg.get("extension_ema", 9))))
+    score -= ext_cost
+    score = round(min(100.0, score), 1)
+    return {
+        "symbol": None,
+        "side": side,
+        "entry": price,
+        "stop": stop,
+        "target": target,
+        "stop_dist": stop_dist,
+        "atr": a,
+        "adx": ax,
+        "vol_mult": vol_mult,
+        "ema_cross": None,
+        "score": score,
+        "reasons": reasons,
+        "bar_close_time": bar["close_time"],
+        "engine": "momentum",
+    }
+
+
 # ---------------------------------------------------------------------------- state
 
 
@@ -496,6 +697,15 @@ class State:
 
     def record(self, symbol: str, side: str, bar_close_time: int, score: float) -> None:
         self.data[symbol] = {"side": side, "bar_close_time": bar_close_time, "score": score}
+
+    def heartbeat_due(self, hours: float) -> bool:
+        if not hours or hours <= 0:
+            return False
+        last = float(self.data.get("__meta__", {}).get("last_heartbeat", 0))
+        return (time.time() * 1000 - last) > hours * 3600_000
+
+    def mark_heartbeat(self) -> None:
+        self.data.setdefault("__meta__", {})["last_heartbeat"] = int(time.time() * 1000)
 
     def save(self) -> None:
         self.path.write_text(json.dumps(self.data, indent=2, sort_keys=True) + "\n")
@@ -551,9 +761,14 @@ def format_signal(s: dict, cfg: dict, leverage: int | None = None) -> str:
         partial = s["entry"] + s["stop_dist"] * partial_r
     else:
         partial = s["entry"] - s["stop_dist"] * partial_r
-    setup = "EMA%d/%d cross" % (int(cfg.get("ema_cross_fast", 9)),
-                                int(cfg.get("ema_cross_slow", 20))) \
-        if s.get("engine") == "ema_cross" else "breakout"
+    engine = s.get("engine", "breakout")
+    if engine == "ema_cross":
+        setup = "EMA%d/%d cross" % (int(cfg.get("ema_cross_fast", 9)),
+                                    int(cfg.get("ema_cross_slow", 20)))
+    elif engine == "momentum":
+        setup = "volume spike + momentum"
+    else:
+        setup = "breakout"
     levels = [
         "setup   %s" % setup,
         "entry   %.8g" % s["entry"],
@@ -576,16 +791,15 @@ def format_signal(s: dict, cfg: dict, leverage: int | None = None) -> str:
         "leverage note: the stop is %.2f%% against you; at %dx that is %.1f%% of margin."
         % (sl_pct, leverage, sl_pct * leverage),
         "",
-        "closed %s candle %s UTC"
-        % (cfg["signal_interval"],
-           datetime.fromtimestamp(s["bar_close_time"] / 1000, timezone.utc).strftime("%Y-%m-%d %H:%M")),
+        "closed %s candle %s"
+        % (cfg["signal_interval"], ist_str(s["bar_close_time"], "%d %b %Y %H:%M")),
     ])
 
 
 # -------------------------------------------------------------------------- universe
 
 
-def build_universe(base: str, size: int):
+def build_universe(base: str, size: int, min_quote_volume: float = 0.0):
     info = http_json(base + "/api/v3/exchangeInfo")
     tradable = {s["symbol"] for s in info["symbols"]
                 if s["quoteAsset"] == "USDT" and s["status"] == "TRADING"}
@@ -604,7 +818,7 @@ def build_universe(base: str, size: int):
             qv = float(t["quoteVolume"])
         except (KeyError, ValueError):
             continue
-        if qv > 0:
+        if qv > 0 and qv >= min_quote_volume:
             rows.append((sym, qv))
     rows.sort(key=lambda r: r[1], reverse=True)
     return [r[0] for r in rows[:size]]
@@ -621,10 +835,11 @@ def _fetch_pair(base: str, sym: str, cfg: dict, now: int):
 
 def scan(cfg: dict, dry_run: bool, size: int | None = None, verbose: bool = True):
     base = cfg["base_url"]
-    universe = build_universe(base, size or cfg["universe_size"])
+    universe = build_universe(base, size or cfg["universe_size"],
+                              cfg.get("min_quote_volume", 0))
     state = State(cfg["state_file"])
     now = int(time.time() * 1000)
-    bar_ms = 3600_000
+    bar_ms = interval_ms(cfg["signal_interval"])
     found = []
 
     workers = max(1, int(cfg.get("workers", 8)))
@@ -646,6 +861,8 @@ def scan(cfg: dict, dry_run: bool, size: int | None = None, verbose: bool = True
         if not sig:
             sig = cross_signal_at(c1h, c4h, last, cfg)
         if not sig:
+            sig = momentum_signal_at(c1h, c4h, last, cfg)
+        if not sig:
             continue
         if not state.allows(sym, sig["side"], sig["bar_close_time"], bar_ms, cfg):
             continue
@@ -661,6 +878,17 @@ def scan(cfg: dict, dry_run: bool, size: int | None = None, verbose: bool = True
             if token and chat:
                 send_telegram(token, chat, format_signal(sig, cfg))
                 time.sleep(0.4)
+
+    if state.heartbeat_due(cfg.get("heartbeat_hours", 0)):
+        if not dry_run:
+            token, chat = tg_token(), tg_chat()
+            if token and chat:
+                send_telegram(token, chat,
+                              "scanner alive - %s - %d new signal(s)"
+                              % (ist_str(None, "%d %b %H:%M"), len(found)))
+        state.mark_heartbeat()
+        if verbose:
+            print("heartbeat sent")
 
     if not dry_run:
         state.save()
@@ -678,7 +906,8 @@ def ema_cross_scan(cfg: dict, size: int | None = None, bars: int = 2,
     not a trade signal on its own.
     """
     base = cfg["base_url"]
-    universe = build_universe(base, size or cfg["universe_size"])
+    universe = build_universe(base, size or cfg["universe_size"],
+                              cfg.get("min_quote_volume", 0))
     now = int(time.time() * 1000)
     fast_n, slow_n = int(cfg["ema_cross_fast"]), int(cfg["ema_cross_slow"])
     workers = max(1, int(cfg.get("workers", 8)))
@@ -760,7 +989,8 @@ def movers_digest(base: str, min_volume: float = 20_000_000, top: int = 10) -> s
             rows.append((sym, chg, qv))
     ups = sorted(rows, key=lambda r: -r[1])[:top]
     downs = sorted(rows, key=lambda r: r[1])[:top]
-    out = ["24h movers (USDT, volume over $%dM)" % int(min_volume / 1e6), "", "UP"]
+    out = ["24h movers (USDT, volume over $%dM) - %s"
+           % (int(min_volume / 1e6), ist_str(None, "%d %b %Y %H:%M")), "", "UP"]
     out += ["  %-12s %+6.1f%%   $%4.0fM" % (s, c, q / 1e6) for s, c, q in ups]
     out += ["", "DOWN"]
     out += ["  %-12s %+6.1f%%   $%4.0fM" % (s, c, q / 1e6) for s, c, q in downs]
