@@ -1,43 +1,86 @@
-name: Volume Momentum Scan
+name: ott-scanner
 
 on:
   schedule:
-    - cron: "3,33 * * * *"
+    # every 15 minutes, a few minutes after the hour so the 1h candle has closed
+    - cron: "4,19,34,49 * * * *"
+    # daily movers digest at 03:30 UTC = 09:00 IST
+    - cron: "30 3 * * *"
   workflow_dispatch:
     inputs:
-      coin:
-        description: "Optional: scan only this coin (e.g. BTC or ETH). Leave empty for full scan"
-        required: false
-        default: ""
+      mode:
+        description: "what to run"
+        required: true
+        default: "test-telegram"
+        type: choice
+        options:
+          - test-telegram
+          - dry-run
+          - scan
+          - ema-cross
+          - digest
+
+permissions:
+  contents: write
 
 concurrency:
-  group: ott-scan
+  group: ott-scanner
   cancel-in-progress: false
 
 jobs:
-  scan:
+  run:
     runs-on: ubuntu-latest
-    timeout-minutes: 8
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version: "3.11"
 
-      - name: Restore state
-        uses: actions/cache@v4
-        with:
-          path: state.json
-          key: volume-state-${{ github.run_id }}
-          restore-keys: volume-state-
-
-      - name: Run scanner
-        run: python ott_scanner.py
+      - name: Scan
+        if: github.event_name != 'schedule' || github.event.schedule != '30 3 * * *'
         env:
           TG_TOKEN: ${{ secrets.TG_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+        run: |
+          case "${{ github.event.inputs.mode }}" in
+            test-telegram) python ott_scanner.py --test-telegram ;;
+            dry-run)       python ott_scanner.py --dry-run ;;
+            ema-cross)     python ott_scanner.py --ema-cross --cross-bars 2 ;;
+            digest)        python ott_scanner.py --digest ;;
+            *)             python ott_scanner.py ;;
+          esac
+
+      - name: Daily movers digest
+        if: github.event_name == 'schedule' && github.event.schedule == '30 3 * * *'
+        env:
+          TG_TOKEN: ${{ secrets.TG_TOKEN }}
+          TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+        run: python ott_scanner.py --digest
+
+      - name: Remember what was already signalled
+        if: always()
+        env:
           GH_TOKEN: ${{ secrets.GH_TOKEN }}
-          TOP_N: "180"
-          MIN_QUOTE_VOLUME: "2500000"
-          SCAN_COIN: ${{ inputs.coin }}
+        run: |
+          if [ ! -f state.json ]; then
+            echo "no state.json yet"
+            exit 0
+          fi
+          if [ -z "$(git status --porcelain state.json)" ]; then
+            echo "state unchanged"
+            exit 0
+          fi
+          git config user.name "ott-scanner"
+          git config user.email "ott-scanner@users.noreply.github.com"
+          git add state.json
+          git commit -m "state: record sent signals [skip ci]"
+          if [ -n "$GH_TOKEN" ]; then
+            git push "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "HEAD:${GITHUB_REF_NAME}" \
+              || echo "push failed - signals still worked, state not saved"
+          else
+            git push || echo "push failed - signals still worked, state not saved"
+          fi
