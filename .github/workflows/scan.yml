@@ -2,12 +2,16 @@ name: Volume Momentum Scan
 
 on:
   schedule:
-    # every 15 min, just after each 15m candle closes
-    - cron: "2,17,32,47 * * * *"
-  workflow_dispatch:   # run manually from the Actions tab anytime (full scan)
+    - cron: "3,33 * * * *"
+  workflow_dispatch:
+    inputs:
+      coin:
+        description: "Optional: scan only this coin (e.g. BTC or ETH). Leave empty for full scan"
+        required: false
+        default: ""
 
 concurrency:
-  group: volume-scan
+  group: ott-scan
   cancel-in-progress: false
 
 jobs:
@@ -33,7 +37,7 @@ jobs:
         env:
           TG_TOKEN: ${{ secrets.TG_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
-          INTERVAL: "15m"
+          GH_TOKEN: ${{ secrets.GH_TOKEN }}
           TOP_N: "180"
           MIN_QUOTE_VOLUME: "2500000"
-          MIN_SCORE: "65"
+          SCAN_COIN: ${{ inputs.coin }}
