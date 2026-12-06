@@ -1,258 +1,824 @@
 #!/usr/bin/env python3
 """
-Volume Spike + Momentum Scanner
-- Supports full scan
-- Supports scanning a specific coin (via SCAN_COIN)
-- Nice Telegram buttons
-- IST time + Heartbeat every 2 hours
+Ott-scanner: major-move scanner for the top N USDT pairs on Binance.
+
+Goals: catch the START of large directional moves, never act on a forming candle,
+never emit buy-then-sell for the same pair a bar apart, and push each signal to
+Telegram with entry / stop / 1:3 target.
+
+Standard library only. Public market data, no API keys.
 """
 
+from __future__ import annotations
+
+import argparse
 import json
 import os
-import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
+import urllib.error
 import urllib.parse
 import urllib.request
-from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timezone, timedelta
+from datetime import datetime, timezone
+from pathlib import Path
 
-BASE = os.getenv("BINANCE_BASE", "https://data-api.binance.vision")
-INTERVAL = "30m"
-TOP_N = int(os.getenv("TOP_N", "180"))
-MIN_QUOTE_VOLUME = float(os.getenv("MIN_QUOTE_VOLUME", "2500000"))
-CANDLES = 100
-COOLDOWN_HOURS = 4
-STATE_FILE = "state.json"
-TG_TOKEN = os.getenv("TG_TOKEN", "")
-TG_CHAT_ID = os.getenv("TG_CHAT_ID", "")
-SCAN_COIN = os.getenv("SCAN_COIN", "").strip().upper()  # e.g. BTC or BTCUSDT
+DEFAULT_BASE = "https://data-api.binance.vision"  # public market data mirror, no API key
+STABLE_BASES = {
+    "USDT", "USDC", "BUSD", "FDUSD", "TUSD", "DAI", "USDP", "EUR", "GBP", "AEUR",
+    "USD", "RLUSD", "RWUSD", "USTC", "GHO", "USDY", "U", "TRY", "BRL",
+    "PAXG", "XAUT", "USD1", "USDE", "BFUSD",
+}
+LEVERAGED_MARKERS = ("UP", "DOWN", "BULL", "BEAR", "3L", "3S", "5L", "5S")
 
-IST = timezone(timedelta(hours=5, minutes=30))
+DEFAULT_CONFIG = {
+    "base_url": DEFAULT_BASE,
+    "universe_size": 200,
+    "signal_interval": "1h",
+    "trend_interval": "4h",
+    "donchian_bars": 20,
+    "volume_multiple": 2.0,
+    "volume_lookback": 20,
+    "adx_min": 24.0,
+    "adx_len": 14,
+    "atr_len": 14,
+    "stop_atr": 1.5,
+    "reward_risk": 3.0,
+    "ema_fast": 50,
+    "ema_slow": 200,
+    "ema_cross_enabled": True,
+    "ema_cross_fast": 9,
+    "ema_cross_slow": 20,
+    "ema_cross_mode": "score",  # score | confirm | off
+    "ema_cross_fresh_bars": 4,
+    "ema_cross_weight": 12,
+    "ema_cross_entry": True,
+    "ema_cross_entry_volume": 1.5,
+    "ema_cross_entry_adx": 20.0,
+    "score_floor": 72,
+    "cooldown_bars": 8,
+    "same_side_bars": 24,
+    "partial_at_r": 2.0,
+    "leverage_used": 10,
+    "workers": 8,
+    "state_file": "state.json",
+}
 
-STABLES = {"USDC", "FDUSD", "TUSD", "USDP", "DAI", "BUSD", "USDE", "EUR", "AEUR", "UST", "PAXG", "XUSD", "USD1"}
+
+def tg_token() -> str | None:
+    """Telegram bot token: TG_TOKEN first, then TELEGRAM_BOT_TOKEN."""
+    return os.environ.get("TG_TOKEN") or os.environ.get("TELEGRAM_BOT_TOKEN")
 
 
-def http_get(path, params=None, retries=3):
-    url = BASE + path
-    if params:
-        url += "?" + urllib.parse.urlencode(params)
+def tg_chat() -> str | None:
+    """Telegram chat id: TG_CHAT_ID first, then TELEGRAM_CHAT_ID."""
+    return os.environ.get("TG_CHAT_ID") or os.environ.get("TELEGRAM_CHAT_ID")
+
+
+# ----------------------------------------------------------------------------- http
+
+
+def http_json(url: str, tries: int = 4, pause: float = 2.0):
     last = None
-    for attempt in range(retries):
+    for attempt in range(tries):
         try:
-            req = urllib.request.Request(url, headers={"User-Agent": "volume-scanner/1.2"})
+            req = urllib.request.Request(url, headers={"User-Agent": "major-move-scanner/1.0"})
             with urllib.request.urlopen(req, timeout=20) as r:
                 return json.loads(r.read().decode())
-        except Exception as e:
+        except urllib.error.HTTPError as e:
             last = e
-            time.sleep(1.4 * (attempt + 1))
-    raise last
+            if e.code in (418, 429):
+                time.sleep(min(60, 5 * (attempt + 1)))
+                continue
+            raise
+        except Exception as e:  # transient network
+            last = e
+            time.sleep(pause * (attempt + 1))
+    raise RuntimeError("GET failed: %s: %s" % (url, last))
 
 
-def get_symbols():
-    if SCAN_COIN:
-        # Single coin mode
-        coin = SCAN_COIN
-        if not coin.endswith("USDT"):
-            coin += "USDT"
-        return [coin]
+def klines(base: str, symbol: str, interval: str, limit: int = 500, start_ms: int | None = None):
+    q = {"symbol": symbol, "interval": interval, "limit": limit}
+    if start_ms:
+        q["startTime"] = start_ms
+    url = base + "/api/v3/klines?" + urllib.parse.urlencode(q)
+    raw = http_json(url)
+    return [
+        {
+            "open_time": int(k[0]),
+            "open": float(k[1]),
+            "high": float(k[2]),
+            "low": float(k[3]),
+            "close": float(k[4]),
+            "volume": float(k[5]),
+            "close_time": int(k[6]),
+        }
+        for k in raw
+    ]
 
-    data = http_get("/api/v3/ticker/24hr")
-    out = []
-    for t in data:
-        s = t["symbol"]
-        if not s.endswith("USDT"):
+
+def closed(candles, now_ms: int | None = None):
+    """Drop the still-forming candle."""
+    now_ms = now_ms if now_ms is not None else int(time.time() * 1000)
+    return [c for c in candles if c["close_time"] < now_ms]
+
+
+# ----------------------------------------------------------------------- indicators
+
+
+def ema(values, n: int):
+    out = [None] * len(values)
+    if len(values) < n:
+        return out
+    k = 2.0 / (n + 1)
+    prev = sum(values[:n]) / n
+    out[n - 1] = prev
+    for i in range(n, len(values)):
+        prev = values[i] * k + prev * (1 - k)
+        out[i] = prev
+    return out
+
+
+def atr(candles, n: int = 14):
+    trs = []
+    for i, c in enumerate(candles):
+        if i == 0:
+            trs.append(c["high"] - c["low"])
+        else:
+            pc = candles[i - 1]["close"]
+            trs.append(max(c["high"] - c["low"], abs(c["high"] - pc), abs(c["low"] - pc)))
+    out = [None] * len(candles)
+    if len(trs) < n:
+        return out
+    prev = sum(trs[:n]) / n
+    out[n - 1] = prev
+    for i in range(n, len(trs)):
+        prev = (prev * (n - 1) + trs[i]) / n
+        out[i] = prev
+    return out
+
+
+def adx_series(candles, n: int = 14):
+    m = len(candles)
+    out = [None] * m
+    if m < n * 2 + 1:
+        return out
+    plus_dm = [0.0]
+    minus_dm = [0.0]
+    trs = [candles[0]["high"] - candles[0]["low"]]
+    for i in range(1, m):
+        up = candles[i]["high"] - candles[i - 1]["high"]
+        dn = candles[i - 1]["low"] - candles[i]["low"]
+        plus_dm.append(up if (up > dn and up > 0) else 0.0)
+        minus_dm.append(dn if (dn > up and dn > 0) else 0.0)
+        pc = candles[i - 1]["close"]
+        trs.append(max(candles[i]["high"] - candles[i]["low"],
+                       abs(candles[i]["high"] - pc), abs(candles[i]["low"] - pc)))
+
+    def wilder(xs):
+        s = [None] * m
+        prev = sum(xs[1:n + 1]) / n
+        s[n] = prev
+        for i in range(n + 1, m):
+            prev = (prev * (n - 1) + xs[i]) / n
+            s[i] = prev
+        return s
+
+    tr_s, p_s, m_s = wilder(trs), wilder(plus_dm), wilder(minus_dm)
+    dx = [None] * m
+    for i in range(m):
+        if tr_s[i] and p_s[i] is not None and m_s[i] is not None and tr_s[i] > 0:
+            pdi = 100 * p_s[i] / tr_s[i]
+            mdi = 100 * m_s[i] / tr_s[i]
+            if pdi + mdi > 0:
+                dx[i] = 100 * abs(pdi - mdi) / (pdi + mdi)
+    start = next((i for i in range(m) if dx[i] is not None), None)
+    if start is None or start + n > m:
+        return out
+    window = [dx[i] for i in range(start, start + n) if dx[i] is not None]
+    if len(window) < n:
+        return out
+    prev = sum(window) / n
+    out[start + n - 1] = prev
+    for i in range(start + n, m):
+        if dx[i] is None:
             continue
-        base = s[:-4]
-        if base in STABLES or base.endswith(("UP", "DOWN", "BULL", "BEAR")):
-            continue
-        qv = float(t["quoteVolume"])
-        if qv < MIN_QUOTE_VOLUME:
-            continue
-        out.append((qv, s))
-    out.sort(reverse=True)
-    return [s for _, s in out[:TOP_N]]
+        prev = (prev * (n - 1) + dx[i]) / n
+        out[i] = prev
+    return out
 
 
-def check_momentum(klines):
-    if len(klines) < 30:
+def ema_cross_state(closes, fast_n: int, slow_n: int, i: int | None = None):
+    """EMA(fast) vs EMA(slow) on closes, like a platform's EMA Cross (9, 20) on Close.
+
+    Returns None when there is not enough history, else:
+      fast, slow        the two EMA values at bar i
+      trend             "bull" (fast above slow) or "bear"
+      bars_since_cross  0 on the bar the cross printed, 1 on the next, ...
+      gap_pct           (fast - slow) / slow * 100
+    """
+    if i is None:
+        i = len(closes) - 1
+    if i < 0 or len(closes) < slow_n + 2 or i < slow_n:
+        return None
+    ef = ema(closes, fast_n)
+    es = ema(closes, slow_n)
+    if ef[i] is None or es[i] is None:
+        return None
+    fast, slow = ef[i], es[i]
+    trend = "bull" if fast > slow else "bear"
+    since = 0
+    j = i
+    while j - 1 >= 0 and ef[j - 1] is not None and es[j - 1] is not None:
+        prev_trend = "bull" if ef[j - 1] > es[j - 1] else "bear"
+        if prev_trend != trend:
+            break
+        since += 1
+        j -= 1
+    return {
+        "fast": fast,
+        "slow": slow,
+        "trend": trend,
+        "bars_since_cross": since,
+        "gap_pct": (fast - slow) / slow * 100 if slow else 0.0,
+    }
+
+
+def rolling_max(values, n: int, i: int):
+    return None if i - n < 0 else max(values[i - n:i])
+
+
+def rolling_min(values, n: int, i: int):
+    return None if i - n < 0 else min(values[i - n:i])
+
+
+# ------------------------------------------------------------------------- strategy
+
+
+def signal_at(c1h, c4h, i: int, cfg: dict):
+    """Evaluate closed 1h bar i against the 4h series. Returns a signal dict or None."""
+    dc = cfg["donchian_bars"]
+    vlb = cfg["volume_lookback"]
+    if i < max(dc, vlb, cfg["ema_slow"] + 1, 30):
         return None
 
-    now_ms = int(time.time() * 1000)
-    kl = [k for k in klines if k[6] < now_ms]
-    if len(kl) < 30:
+    bar = c1h[i]
+    close = bar["close"]
+
+    regime_bars = [c for c in c4h if c["close_time"] <= bar["close_time"]]
+    if len(regime_bars) < cfg["ema_slow"] + 1:
+        return None
+    closes4 = [c["close"] for c in regime_bars]
+    ef, es = ema(closes4, cfg["ema_fast"]), ema(closes4, cfg["ema_slow"])
+    if ef[-1] is None or es[-1] is None:
+        return None
+    regime = "up" if ef[-1] > es[-1] else "down"
+    regime_strength = abs(ef[-1] - es[-1]) / es[-1]
+
+    highs = [c["high"] for c in c1h]
+    lows = [c["low"] for c in c1h]
+    vols = [c["volume"] for c in c1h]
+    closes = [c["close"] for c in c1h]
+
+    hh = rolling_max(highs, dc, i)
+    ll = rolling_min(lows, dc, i)
+    if hh is None or ll is None:
         return None
 
-    closes = [float(k[4]) for k in kl]
-    volumes = [float(k[5]) for k in kl]
-    highs = [float(k[2]) for k in kl]
-    lows = [float(k[3]) for k in kl]
-
-    i = len(closes) - 1
-
-    vol_avg = sum(volumes[i-20:i]) / 20
-    if vol_avg <= 0:
+    a = atr(c1h, cfg["atr_len"])[i]
+    ax = adx_series(c1h, cfg["adx_len"])[i]
+    if a is None or a <= 0 or ax is None:
         return None
 
-    current_vol = volumes[i]
-    vol_ratio = current_vol / vol_avg
+    vol_avg = sum(vols[i - vlb:i]) / vlb
+    vol_mult = bar["volume"] / vol_avg if vol_avg > 0 else 0.0
 
-    if vol_ratio < 2.8:
+    side = None
+    if regime == "up" and close > hh:
+        side = "LONG"
+    elif regime == "down" and close < ll:
+        side = "SHORT"
+    if side is None:
         return None
 
-    change_1 = (closes[i] - closes[i-1]) / closes[i-1] * 100
-    change_3 = (closes[i] - closes[i-3]) / closes[i-3] * 100
+    # EMA fast/slow cross (platform default: EMA Cross 9/20 on Close).
+    xc = None
+    if cfg.get("ema_cross_enabled", True):
+        xc = ema_cross_state(closes, cfg["ema_cross_fast"], cfg["ema_cross_slow"], i)
+        if xc is None:
+            return None
+        cross_mode = cfg.get("ema_cross_mode", "confirm")
+        if cross_mode == "confirm":
+            if side == "LONG" and xc["trend"] != "bull":
+                return None
+            if side == "SHORT" and xc["trend"] != "bear":
+                return None
 
-    if change_1 < 1.8 and change_3 < 3.5:
+    if vol_mult < cfg["volume_multiple"]:
+        return None
+    if ax < cfg["adx_min"]:
         return None
 
-    if change_1 > 12:
+    score = 0.0
+    reasons = []
+    score += min(25.0, (vol_mult - 1.0) * 25.0)
+    reasons.append("volume %.1fx avg" % vol_mult)
+    score += min(25.0, max(0.0, (ax - cfg["adx_min"]) * 1.2))
+    reasons.append("ADX %.0f" % ax)
+    breakout_atr = (close - hh) / a if side == "LONG" else (ll - close) / a
+    score += min(20.0, max(0.0, breakout_atr * 20.0))
+    reasons.append("breakout %.2f ATR past the %d-bar range" % (breakout_atr, dc))
+    pre_range = None
+    if i - 1 - dc >= 0:
+        pre_range = max(highs[i - 1 - dc:i - 1]) - min(lows[i - 1 - dc:i - 1])
+    if pre_range and pre_range > 0:
+        squeeze = 1.0 - min(1.0, (pre_range / a) / 8.0)
+        score += min(15.0, squeeze * 15.0)
+        if squeeze > 0.5:
+            reasons.append("range was compressed before the break")
+    score += min(15.0, regime_strength * 300.0)
+    reasons.append("4h trend %s (EMA%d vs EMA%d)" % (regime, cfg["ema_fast"], cfg["ema_slow"]))
+    if xc is not None:
+        since = xc["bars_since_cross"]
+        if since <= cfg["ema_cross_fresh_bars"]:
+            score += cfg["ema_cross_weight"]
+            reasons.append("EMA%d/EMA%d %s cross %d bar(s) ago"
+                           % (cfg["ema_cross_fast"], cfg["ema_cross_slow"],
+                              "bullish" if xc["trend"] == "bull" else "bearish", since))
+        else:
+            reasons.append("EMA%d above EMA%d since %d bars"
+                           % (cfg["ema_cross_fast"], cfg["ema_cross_slow"], since)
+                           if xc["trend"] == "bull"
+                           else "EMA%d below EMA%d since %d bars"
+                           % (cfg["ema_cross_fast"], cfg["ema_cross_slow"], since))
+    score = round(min(100.0, score), 1)
+    if score < cfg["score_floor"]:
         return None
 
-    price = closes[i]
-    recent_low = min(lows[i-8:i+1])
-
-    sl = price - (price - recent_low) * 0.7
-    risk = price - sl
-    if risk <= 0:
-        return None
-    tp = price + risk * 2.2
+    stop_dist = cfg["stop_atr"] * a
+    entry = close
+    if side == "LONG":
+        stop = entry - stop_dist
+        target = entry + stop_dist * cfg["reward_risk"]
+    else:
+        stop = entry + stop_dist
+        target = entry - stop_dist * cfg["reward_risk"]
 
     return {
-        "side": "BUY",
-        "price": price,
-        "sl": sl,
-        "tp": tp,
-        "vol_ratio": vol_ratio,
-        "change_1": change_1,
-        "change_3": change_3,
-        "close_ms": kl[i][6]
+        "symbol": None,
+        "side": side,
+        "entry": entry,
+        "stop": stop,
+        "target": target,
+        "stop_dist": stop_dist,
+        "atr": a,
+        "adx": ax,
+        "vol_mult": vol_mult,
+        "ema_cross": xc,
+        "score": score,
+        "reasons": reasons,
+        "bar_close_time": bar["close_time"],
+        "engine": "breakout",
     }
 
 
-def scan_symbol(sym):
-    try:
-        kl = http_get("/api/v3/klines", {
-            "symbol": sym,
-            "interval": INTERVAL,
-            "limit": CANDLES
-        })
-        sig = check_momentum(kl)
-        if sig:
-            sig["sym"] = sym
-            return sig
-    except Exception as e:
-        print(f"[warn] {sym}: {e}", file=sys.stderr)
-    return None
+def cross_signal_at(c1h, c4h, i: int, cfg: dict):
+    """Entry taken ON a fresh EMA fast/slow cross, the same event the platform paints.
 
+    Only bars whose cross just printed are considered, and only when the move has
+    participation: volume >= ema_cross_entry_volume x the 20-bar average, ADX above
+    ema_cross_entry_adx, and the 4h EMA50/EMA200 trend pointing the same way.
+    """
+    if not cfg.get("ema_cross_entry", True):
+        return None
+    fast_n, slow_n = int(cfg["ema_cross_fast"]), int(cfg["ema_cross_slow"])
+    if i < max(slow_n + 25, cfg["ema_slow"] + 1, 30):
+        return None
 
-def load_state():
-    try:
-        with open(STATE_FILE) as f:
-            return json.load(f)
-    except Exception:
-        return {"last": {}, "last_heartbeat": 0}
+    bar = c1h[i]
+    closes = [c["close"] for c in c1h]
+    xc = ema_cross_state(closes, fast_n, slow_n, i)
+    if not xc or xc["bars_since_cross"] != 0:
+        return None
+    if xc["trend"] == "bull":
+        side = "LONG"
+    else:
+        side = "SHORT"
 
+    a = atr(c1h, cfg["atr_len"])[i]
+    if a is None or a <= 0:
+        return None
+    ax = adx_series(c1h, cfg["adx_len"])[i]
+    if ax is None or ax < cfg["ema_cross_entry_adx"]:
+        return None
 
-def save_state(state):
-    with open(STATE_FILE, "w") as f:
-        json.dump(state, f)
+    vols = [c["volume"] for c in c1h]
+    vol_avg = sum(vols[i - 20:i]) / 20 if i >= 20 else 0.0
+    vol_mult = bar["volume"] / vol_avg if vol_avg > 0 else 0.0
+    if vol_mult < cfg["ema_cross_entry_volume"]:
+        return None
 
+    regime_bars = [c for c in c4h if c["close_time"] <= bar["close_time"]]
+    if len(regime_bars) < cfg["ema_slow"] + 1:
+        return None
+    closes4 = [c["close"] for c in regime_bars]
+    ef, es = ema(closes4, cfg["ema_fast"]), ema(closes4, cfg["ema_slow"])
+    if ef[-1] is None or es[-1] is None:
+        return None
+    regime = "up" if ef[-1] > es[-1] else "down"
+    if (side == "LONG" and regime != "up") or (side == "SHORT" and regime != "down"):
+        return None
 
-def send_telegram(text, buttons=None):
-    if not (TG_TOKEN and TG_CHAT_ID):
-        print("[dry-run]\n" + text)
-        return True
+    score = 55.0
+    reasons = ["fresh EMA%d/EMA%d %s cross on this closed candle"
+               % (fast_n, slow_n, "bullish" if side == "LONG" else "bearish")]
+    score += min(15.0, (vol_mult - cfg["ema_cross_entry_volume"]) * 15.0 + 5.0)
+    reasons.append("volume %.1fx avg" % vol_mult)
+    score += min(12.0, max(0.0, (ax - cfg["ema_cross_entry_adx"]) * 0.8))
+    reasons.append("ADX %.0f" % ax)
+    score += min(10.0, abs(xc["gap_pct"]) * 4.0)
+    reasons.append("EMA gap %.2f%%" % xc["gap_pct"])
+    reasons.append("4h trend %s (EMA%d vs EMA%d)"
+                   % (regime, cfg["ema_fast"], cfg["ema_slow"]))
+    score = round(min(100.0, score), 1)
 
-    payload = {
-        "chat_id": TG_CHAT_ID,
-        "text": text,
-        "parse_mode": "HTML",
-        "disable_web_page_preview": True
+    entry = bar["close"]
+    stop_dist = cfg["stop_atr"] * a
+    if side == "LONG":
+        stop = entry - stop_dist
+        target = entry + stop_dist * cfg["reward_risk"]
+    else:
+        stop = entry + stop_dist
+        target = entry - stop_dist * cfg["reward_risk"]
+
+    return {
+        "symbol": None,
+        "side": side,
+        "entry": entry,
+        "stop": stop,
+        "target": target,
+        "stop_dist": stop_dist,
+        "atr": a,
+        "adx": ax,
+        "vol_mult": vol_mult,
+        "ema_cross": xc,
+        "score": score,
+        "reasons": reasons,
+        "bar_close_time": bar["close_time"],
+        "engine": "ema_cross",
     }
 
-    if buttons:
-        payload["reply_markup"] = json.dumps({"inline_keyboard": buttons})
 
-    data = urllib.parse.urlencode(payload).encode()
-    url = f"https://api.telegram.org/bot{TG_TOKEN}/sendMessage"
-
-    try:
-        urllib.request.urlopen(urllib.request.Request(url, data=data), timeout=20).read()
-        return True
-    except Exception as e:
-        print(f"[warn] Telegram: {e}", file=sys.stderr)
-        return False
+# ---------------------------------------------------------------------------- state
 
 
-def fmt(p):
-    if p >= 100:
-        return f"{p:,.2f}"
-    if p >= 1:
-        return f"{p:.4f}".rstrip("0").rstrip(".")
-    return f"{p:.6f}".rstrip("0").rstrip(".")
+class State:
+    """Per-symbol memory so one pair cannot flip-flop between bars."""
+
+    def __init__(self, path: str):
+        self.path = Path(path)
+        self.data = {}
+        if self.path.exists():
+            try:
+                self.data = json.loads(self.path.read_text())
+            except Exception:
+                self.data = {}
+
+    def allows(self, symbol: str, side: str, bar_close_time: int, bar_ms: int, cfg: dict) -> bool:
+        last = self.data.get(symbol)
+        if not last:
+            return True
+        if last.get("bar_close_time") == bar_close_time:
+            return False
+        bars_since = max(0, (bar_close_time - last["bar_close_time"]) // bar_ms)
+        if last.get("side") == side:
+            return bars_since >= cfg["same_side_bars"]
+        return bars_since >= cfg["cooldown_bars"]
+
+    def record(self, symbol: str, side: str, bar_close_time: int, score: float) -> None:
+        self.data[symbol] = {"side": side, "bar_close_time": bar_close_time, "score": score}
+
+    def save(self) -> None:
+        self.path.write_text(json.dumps(self.data, indent=2, sort_keys=True) + "\n")
 
 
-def main():
-    state = load_state()
-    last = state.setdefault("last", {})
-    now_ms = int(time.time() * 1000)
-    cooldown_ms = COOLDOWN_HOURS * 3600 * 1000
+# ------------------------------------------------------------------------- telegram
 
-    symbols = get_symbols()
-    mode = f"Single coin: {SCAN_COIN}" if SCAN_COIN else f"Full scan ({len(symbols)} pairs)"
-    print(f"Mode: {mode}")
 
-    with ThreadPoolExecutor(max_workers=10) as ex:
-        results = [r for r in ex.map(scan_symbol, symbols) if r]
+def send_telegram(token: str, chat_id: str, text: str) -> bool:
+    url = "https://api.telegram.org/bot%s/sendMessage" % token
+    body = json.dumps({"chat_id": chat_id, "text": text,
+                       "disable_web_page_preview": True}).encode()
+    for attempt in range(4):
+        try:
+            req = urllib.request.Request(url, data=body,
+                                         headers={"Content-Type": "application/json"})
+            with urllib.request.urlopen(req, timeout=20) as r:
+                if r.status == 200:
+                    return True
+        except urllib.error.HTTPError as e:
+            if e.code == 429:
+                try:
+                    wait = json.loads(e.read().decode()).get("parameters", {}).get("retry_after", 5)
+                except Exception:
+                    wait = 5
+                time.sleep(min(60, float(wait)))
+                continue
+            return False
+        except Exception:
+            time.sleep(2 * (attempt + 1))
+    return False
 
-    fresh = []
-    for r in results:
-        sym = r["sym"]
-        prev = last.get(sym, {})
-        if now_ms - prev.get("ts", 0) < cooldown_ms and not SCAN_COIN:
+
+def format_signal(s: dict, cfg: dict, leverage: int | None = None) -> str:
+    rr = cfg["reward_risk"]
+    leverage = leverage or int(cfg.get("leverage_used", 10))
+    risk_pct = 1.0
+    sl_pct = abs(s["entry"] - s["stop"]) / s["entry"] * 100
+    head = "LONG" if s["side"] == "LONG" else "SHORT"
+    partial_r = float(cfg.get("partial_at_r", 2.0))
+    xc = s.get("ema_cross")
+    if xc:
+        since = int(xc["bars_since_cross"])
+        when = "this candle" if since == 0 else "%d candle%s ago" % (since, "" if since == 1 else "s")
+        cross_line = "ema%d/ema%d  %.8g / %.8g  (%s, %.2f%% apart, crossed %s)" % (
+            int(cfg.get("ema_cross_fast", 9)), int(cfg.get("ema_cross_slow", 20)),
+            xc["fast"], xc["slow"],
+            "bullish" if xc["trend"] == "bull" else "bearish",
+            xc["gap_pct"], when)
+    else:
+        cross_line = None
+    if s["side"] == "LONG":
+        partial = s["entry"] + s["stop_dist"] * partial_r
+    else:
+        partial = s["entry"] - s["stop_dist"] * partial_r
+    setup = "EMA%d/%d cross" % (int(cfg.get("ema_cross_fast", 9)),
+                                int(cfg.get("ema_cross_slow", 20))) \
+        if s.get("engine") == "ema_cross" else "breakout"
+    levels = [
+        "setup   %s" % setup,
+        "entry   %.8g" % s["entry"],
+        "stop    %.8g  (%.2f%% away)" % (s["stop"], sl_pct),
+        "take 1  %.8g  (1:%g) - bank half" % (partial, partial_r),
+        "target  %.8g  (1:%.0f)" % (s["target"], rr),
+    ]
+    if cross_line:
+        levels += ["", cross_line]
+    return "\n".join([
+        "%s  %s" % (head, s["symbol"]),
+        "quality %.0f/100" % s["score"],
+        "",
+        *levels,
+        "",
+        "; ".join(s["reasons"]),
+        "",
+        "size: risk %.0f%% of account at %dx -> exposure %.2fx account value"
+        % (risk_pct, leverage, risk_pct / sl_pct * leverage),
+        "leverage note: the stop is %.2f%% against you; at %dx that is %.1f%% of margin."
+        % (sl_pct, leverage, sl_pct * leverage),
+        "",
+        "closed %s candle %s UTC"
+        % (cfg["signal_interval"],
+           datetime.fromtimestamp(s["bar_close_time"] / 1000, timezone.utc).strftime("%Y-%m-%d %H:%M")),
+    ])
+
+
+# -------------------------------------------------------------------------- universe
+
+
+def build_universe(base: str, size: int):
+    info = http_json(base + "/api/v3/exchangeInfo")
+    tradable = {s["symbol"] for s in info["symbols"]
+                if s["quoteAsset"] == "USDT" and s["status"] == "TRADING"}
+    tickers = http_json(base + "/api/v3/ticker/24hr")
+    rows = []
+    for t in tickers:
+        sym = t["symbol"]
+        if sym not in tradable:
             continue
-        fresh.append(r)
+        base_asset = sym[:-4]
+        if base_asset in STABLE_BASES:
+            continue
+        if any(base_asset.endswith(m) for m in LEVERAGED_MARKERS):
+            continue
+        try:
+            qv = float(t["quoteVolume"])
+        except (KeyError, ValueError):
+            continue
+        if qv > 0:
+            rows.append((sym, qv))
+    rows.sort(key=lambda r: r[1], reverse=True)
+    return [r[0] for r in rows[:size]]
 
-    now_ist = datetime.now(IST).strftime("%d %b %I:%M %p IST")
 
-    # Heartbeat every 2 hours (only on full scan)
-    if not SCAN_COIN:
-        last_hb = state.get("last_heartbeat", 0)
-        if now_ms - last_hb > 2 * 3600 * 1000:
-            send_telegram(f"Volume Scanner alive | {now_ist} | New signals: {len(fresh)}")
-            state["last_heartbeat"] = now_ms
+# ------------------------------------------------------------------------------ run
 
-    if not fresh:
-        if SCAN_COIN:
-            send_telegram(f"No strong volume momentum found for <b>{SCAN_COIN}</b>\n{now_ist}")
-        save_state(state)
+
+def _fetch_pair(base: str, sym: str, cfg: dict, now: int):
+    c1h = closed(klines(base, sym, cfg["signal_interval"], 500), now)
+    c4h = closed(klines(base, sym, cfg["trend_interval"], 400), now)
+    return sym, c1h, c4h
+
+
+def scan(cfg: dict, dry_run: bool, size: int | None = None, verbose: bool = True):
+    base = cfg["base_url"]
+    universe = build_universe(base, size or cfg["universe_size"])
+    state = State(cfg["state_file"])
+    now = int(time.time() * 1000)
+    bar_ms = 3600_000
+    found = []
+
+    workers = max(1, int(cfg.get("workers", 8)))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = [pool.submit(_fetch_pair, base, sym, cfg, now) for sym in universe]
+    results = []
+    for fut in futures:
+        try:
+            results.append(fut.result())
+        except Exception as e:
+            if verbose:
+                print("  ! data error %s" % e)
+
+    for sym, c1h, c4h in results:
+        if len(c1h) < cfg["ema_slow"] + 5 or len(c4h) < cfg["ema_slow"] + 5:
+            continue
+        last = len(c1h) - 1
+        sig = signal_at(c1h, c4h, last, cfg)
+        if not sig:
+            sig = cross_signal_at(c1h, c4h, last, cfg)
+        if not sig:
+            continue
+        if not state.allows(sym, sig["side"], sig["bar_close_time"], bar_ms, cfg):
+            continue
+        sig["symbol"] = sym
+        found.append(sig)
+        state.record(sym, sig["side"], sig["bar_close_time"], sig["score"])
+        if verbose:
+            print("  SIGNAL %s %s %s score %.0f"
+                  % (sym, sig["side"], sig.get("engine", "breakout"), sig["score"]))
+        if not dry_run:
+            token = tg_token()
+            chat = tg_chat()
+            if token and chat:
+                send_telegram(token, chat, format_signal(sig, cfg))
+                time.sleep(0.4)
+
+    if not dry_run:
+        state.save()
+    if verbose:
+        print("scanned %d pairs, %d new signal(s)" % (len(universe), len(found)))
+    return found
+
+
+def ema_cross_scan(cfg: dict, size: int | None = None, bars: int = 2,
+                   dry_run: bool = False, verbose: bool = True):
+    """Pure EMA fast/slow cross screen - the same event your platform paints on the chart.
+
+    Lists every pair in the universe whose EMA(fast) crossed EMA(slow) on Close within the
+    last `bars` closed candles. Informational only: it does not touch state.json and it is
+    not a trade signal on its own.
+    """
+    base = cfg["base_url"]
+    universe = build_universe(base, size or cfg["universe_size"])
+    now = int(time.time() * 1000)
+    fast_n, slow_n = int(cfg["ema_cross_fast"]), int(cfg["ema_cross_slow"])
+    workers = max(1, int(cfg.get("workers", 8)))
+
+    def one(sym):
+        c1h = closed(klines(base, sym, cfg["signal_interval"], 300), now)
+        if len(c1h) < slow_n + 5:
+            return None
+        closes = [c["close"] for c in c1h]
+        xc = ema_cross_state(closes, fast_n, slow_n, len(closes) - 1)
+        if not xc or xc["bars_since_cross"] > bars:
+            return None
+        return {"symbol": sym, "close": closes[-1], "cross": xc,
+                "close_time": c1h[-1]["close_time"]}
+
+    rows = []
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = [pool.submit(one, sym) for sym in universe]
+    for fut in futures:
+        try:
+            r = fut.result()
+        except Exception as e:
+            if verbose:
+                print("  ! data error %s" % e)
+            continue
+        if r:
+            rows.append(r)
+
+    rows.sort(key=lambda r: -abs(r["cross"]["gap_pct"]))
+    bulls = [r for r in rows if r["cross"]["trend"] == "bull"]
+    bears = [r for r in rows if r["cross"]["trend"] == "bear"]
+    out = ["EMA%d/EMA%d crosses, %s chart, last %d closed candle(s)"
+           % (fast_n, slow_n, cfg["signal_interval"], bars), ""]
+    for title, group in (("BULLISH", bulls), ("BEARISH", bears)):
+        out.append(title)
+        if not group:
+            out.append("  (none)")
+        for r in group:
+            xc = r["cross"]
+            since = xc["bars_since_cross"]
+            out.append("  %-12s close %.8g   ema%d %.8g / ema%d %.8g   %+.2f%%   cross %s"
+                       % (r["symbol"], r["close"], fast_n, xc["fast"], slow_n, xc["slow"],
+                          xc["gap_pct"],
+                          "this candle" if since == 0 else ("%d candle%s ago"
+                                                            % (since, "" if since == 1 else "s"))))
+        out.append("")
+    out.append("scanned %d pairs, %d cross(es)" % (len(universe), len(rows)))
+    text = "\n".join(out)
+
+    if not dry_run:
+        token = tg_token()
+        chat = tg_chat()
+        if token and chat and rows:
+            send_telegram(token, chat, text)
+    if verbose:
+        print(text)
+    return text, rows
+
+
+def movers_digest(base: str, min_volume: float = 20_000_000, top: int = 10) -> str:
+    """24h movers among liquid USDT pairs - context for the day, not a signal."""
+    tickers = http_json(base + "/api/v3/ticker/24hr")
+    rows = []
+    for t in tickers:
+        sym = t["symbol"]
+        if not sym.endswith("USDT"):
+            continue
+        asset = sym[:-4]
+        if asset in STABLE_BASES or asset.endswith("USD"):
+            continue
+        if any(asset.endswith(m) for m in LEVERAGED_MARKERS):
+            continue
+        try:
+            qv = float(t.get("quoteVolume", 0))
+            chg = float(t.get("priceChangePercent", 0))
+        except (TypeError, ValueError):
+            continue
+        if qv >= min_volume:
+            rows.append((sym, chg, qv))
+    ups = sorted(rows, key=lambda r: -r[1])[:top]
+    downs = sorted(rows, key=lambda r: r[1])[:top]
+    out = ["24h movers (USDT, volume over $%dM)" % int(min_volume / 1e6), "", "UP"]
+    out += ["  %-12s %+6.1f%%   $%4.0fM" % (s, c, q / 1e6) for s, c, q in ups]
+    out += ["", "DOWN"]
+    out += ["  %-12s %+6.1f%%   $%4.0fM" % (s, c, q / 1e6) for s, c, q in downs]
+    return "\n".join(out)
+
+
+def load_config(path: str | None = None) -> dict:
+    """Defaults are built in, so no config.json file is required.
+
+    If a config.json exists next to this script it is merged over the defaults;
+    environment variables (BINANCE_BASE) still win.
+    """
+    cfg = dict(DEFAULT_CONFIG)
+    p = Path(path or "config.json")
+    if p.exists():
+        cfg.update(json.loads(p.read_text()))
+    if os.environ.get("BINANCE_BASE"):
+        cfg["base_url"] = os.environ["BINANCE_BASE"]
+    return cfg
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description="Ott-scanner: major-move scanner for top USDT pairs")
+    ap.add_argument("--config", default="config.json")
+    ap.add_argument("--dry-run", action="store_true", help="print signals, send nothing, keep no state")
+    ap.add_argument("--size", type=int, default=None, help="override universe size")
+    ap.add_argument("--test-telegram", action="store_true", help="send a hello message and exit")
+    ap.add_argument("--digest", action="store_true", help="send the 24h movers digest and exit")
+    ap.add_argument("--ema-cross", action="store_true",
+                    help="list pairs whose EMA9/EMA20 crossed on Close recently, then exit")
+    ap.add_argument("--cross-bars", type=int, default=2,
+                    help="how many closed candles back the EMA cross may be (default 2)")
+    args = ap.parse_args()
+    cfg = load_config(args.config)
+
+    if args.digest:
+        text = movers_digest(cfg["base_url"])
+        token = tg_token()
+        chat = tg_chat()
+        if token and chat and not args.dry_run:
+            send_telegram(token, chat, text)
+        print(text)
         return
 
-    for r in sorted(fresh, key=lambda x: x["vol_ratio"], reverse=True):
-        sym = r["sym"]
-        chart_link = f"https://www.tradingview.com/chart/?symbol=BINANCE:{sym}&interval=30"
-        binance_link = f"https://www.binance.com/en/trade/{sym}"
+    if args.ema_cross:
+        ema_cross_scan(cfg, size=args.size, bars=args.cross_bars, dry_run=args.dry_run)
+        return
 
-        text = (
-            f"<b>GREEN BUY</b>  {sym[:-4]}/USDT\n\n"
-            f"Entry: <b>{fmt(r['price'])}</b>\n"
-            f"Stop Loss: {fmt(r['sl'])}\n"
-            f"Take Profit: {fmt(r['tp'])}\n\n"
-            f"Volume: {r['vol_ratio']:.1f}x\n"
-            f"Change: {r['change_1']:.1f}%\n"
-            f"Time: {now_ist}"
-        )
+    if args.test_telegram:
+        token = tg_token()
+        chat = tg_chat()
+        if not token or not chat:
+            raise SystemExit("TG_TOKEN / TG_CHAT_ID are not set (or TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID)")
+        ok = send_telegram(token, chat, "Ott-scanner is wired up. Signals will arrive here.")
+        print("telegram ok" if ok else "telegram FAILED")
+        return
 
-        buttons = [[
-            {"text": "View Chart", "url": chart_link},
-            {"text": "Binance", "url": binance_link}
-        ]]
-
-        send_telegram(text, buttons)
-        last[sym] = {"ts": now_ms}
-        time.sleep(0.3)
-
-    save_state(state)
+    scan(cfg, dry_run=args.dry_run, size=args.size)
 
 
 if __name__ == "__main__":
