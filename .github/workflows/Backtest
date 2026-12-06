@@ -1,0 +1,43 @@
+name: Backtest
+
+on:
+  workflow_dispatch:
+    inputs:
+      days:
+        description: "How many days back to test"
+        required: false
+        default: "21"
+      min_score:
+        description: "Score gate for the headline result"
+        required: false
+        default: "65"
+
+jobs:
+  backtest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run backtest
+        run: |
+          python -u backtest.py 2>&1 | tee backtest_report.txt
+          { echo '```'; cat backtest_report.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+        env:
+          DAYS: ${{ inputs.days }}
+          MIN_SCORE: ${{ inputs.min_score }}
+          BT_TOP_N: "120"
+          HOLD_HOURS: "8"
+          FEE_PCT: "0.2"
+
+      - name: Save trade list
+        uses: actions/upload-artifact@v4
+        with:
+          name: backtest-trades
+          path: |
+            backtest_trades.csv
+            backtest_report.txt
