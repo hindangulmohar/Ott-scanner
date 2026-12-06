@@ -10,6 +10,9 @@ Never acts on a forming candle, never emits buy-then-sell for the same pair a ba
 apart, and pushes each signal to Telegram with entry / stop / 1:3 target.
 Every time in the message is India Standard Time.
 
+The 6-hourly "scanner alive" note also says why a candle was quiet: how many
+pairs had data, which gate held the rest back, and the closest scores.
+
 Standard library only. Public market data, no API keys.
 """
 
@@ -19,6 +22,7 @@ import argparse
 import json
 import os
 import time
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 import urllib.error
 import urllib.parse
@@ -833,6 +837,92 @@ def _fetch_pair(base: str, sym: str, cfg: dict, now: int):
     return sym, c1h, c4h
 
 
+def heartbeat_slot(hours: float) -> bool:
+    """True on the first scan of each `hours`-long window.
+
+    Deliberately does not depend on state.json: if the state commit fails, an
+    every-run heartbeat is worse than no heartbeat at all. Scans land at :03 and
+    :33 past the hour, so only the :03 one can qualify, and a late run still does
+    up to minute 29.
+    """
+    if not hours or hours <= 0:
+        return False
+    now = datetime.now(IST)
+    step = max(1, int(round(hours)))
+    return now.minute < 30 and now.hour % step == 0
+
+
+def funnel_text(cfg: dict, stage_counts: Counter) -> str:
+    """One line saying where the universe stopped on this candle."""
+    labels = [
+        ("no_break", "no break of the %d-candle range" % cfg["donchian_bars"]),
+        ("volume", "volume under %.1fx avg" % cfg["volume_multiple"]),
+        ("adx", "ADX under %.0f" % cfg["adx_min"]),
+        ("close", "close too weak"),
+        ("score", "score under %d" % cfg["score_floor"]),
+        ("bars", "too little history"),
+        ("atr", "no ATR/ADX yet"),
+        ("cooldown", "already signalled recently"),
+    ]
+    parts = ["%d %s" % (stage_counts[k], t) for k, t in labels if stage_counts.get(k)]
+    return ", ".join(parts) if parts else "nothing in the universe right now"
+
+
+def heartbeat_text(cfg: dict, scanned: int, with_data: int, found: list,
+                   stage_counts: Counter, near: list) -> str:
+    """The 'still alive' note, which also says why it was quiet."""
+    lines = ["scanner alive - %s" % ist_str(None, "%d %b %H:%M")]
+    lines.append("%d pairs scanned, %d had data, %d new signal(s)"
+                 % (scanned, with_data, len(found)))
+    if found:
+        engines = Counter(s.get("engine", "breakout") for s in found)
+        lines.append("engines: " + ", ".join("%s %d" % (e, n) for e, n in engines.items()))
+        return "\n".join(lines)
+    lines.append("held back: " + funnel_text(cfg, stage_counts))
+    if near:
+        top = sorted(near, reverse=True)[:3]
+        lines.append("closest: " + ", ".join("%s %s %.0f/100" % (sym, side, score)
+                                             for score, sym, side in top))
+    return "\n".join(lines)
+
+
+def quiet_report(cfg: dict, results) -> tuple:
+    """Where the universe stopped on this candle, worked out by relaxing the gates.
+
+    Each pair is re-run with the later gates switched off, so the first gate that
+    rejects it is the one reported. Costs a few extra passes, so it only runs when
+    a heartbeat is due or when printing a dry run.
+    """
+    stages = Counter()
+    near = []
+    all_off = dict(cfg, volume_multiple=0.0, adx_min=0.0, strong_close_min=0.0,
+                   score_floor=0.0)
+    volume_on = dict(all_off, volume_multiple=cfg["volume_multiple"])
+    adx_on = dict(volume_on, adx_min=cfg["adx_min"])
+    bare_close = dict(adx_on, strong_close_min=cfg["strong_close_min"])
+    for sym, c1h, c4h in results:
+        if len(c1h) < cfg["ema_slow"] + 5 or len(c4h) < cfg["ema_slow"] + 5:
+            stages["bars"] += 1
+            continue
+        i = len(c1h) - 1
+        if signal_at(c1h, c4h, i, all_off) is None:
+            stages["no_break"] += 1
+            continue
+        if signal_at(c1h, c4h, i, volume_on) is None:
+            stages["volume"] += 1
+            continue
+        if signal_at(c1h, c4h, i, adx_on) is None:
+            stages["adx"] += 1
+            continue
+        got = signal_at(c1h, c4h, i, bare_close)
+        if got is None:
+            stages["close"] += 1
+            continue
+        stages["score"] += 1
+        near.append((float(got["score"]), sym, got["side"]))
+    return stages, near
+
+
 def scan(cfg: dict, dry_run: bool, size: int | None = None, verbose: bool = True):
     base = cfg["base_url"]
     universe = build_universe(base, size or cfg["universe_size"],
@@ -853,9 +943,11 @@ def scan(cfg: dict, dry_run: bool, size: int | None = None, verbose: bool = True
             if verbose:
                 print("  ! data error %s" % e)
 
+    with_data = 0
     for sym, c1h, c4h in results:
         if len(c1h) < cfg["ema_slow"] + 5 or len(c4h) < cfg["ema_slow"] + 5:
             continue
+        with_data += 1
         last = len(c1h) - 1
         sig = signal_at(c1h, c4h, last, cfg)
         if not sig:
@@ -879,20 +971,29 @@ def scan(cfg: dict, dry_run: bool, size: int | None = None, verbose: bool = True
                 send_telegram(token, chat, format_signal(sig, cfg))
                 time.sleep(0.4)
 
-    if state.heartbeat_due(cfg.get("heartbeat_hours", 0)):
-        if not dry_run:
-            token, chat = tg_token(), tg_chat()
-            if token and chat:
-                send_telegram(token, chat,
-                              "scanner alive - %s - %d new signal(s)"
-                              % (ist_str(None, "%d %b %H:%M"), len(found)))
+    quiet = None
+    due = heartbeat_slot(cfg.get("heartbeat_hours", 0))
+    if due or verbose:
+        quiet = quiet_report(cfg, results)
+
+    if due:
+        token, chat = tg_token(), tg_chat()
+        text = heartbeat_text(cfg, len(universe), with_data, found, quiet[0], quiet[1])
+        if not dry_run and token and chat:
+            send_telegram(token, chat, text)
         state.mark_heartbeat()
         if verbose:
-            print("heartbeat sent")
+            print(text)
 
     if not dry_run:
         state.save()
     if verbose:
+        if quiet:
+            print(funnel_text(cfg, quiet[0]))
+            if quiet[1]:
+                top = sorted(quiet[1], reverse=True)[:5]
+                print("closest: " + ", ".join("%s %s %.0f" % (sym, side, score)
+                                              for score, sym, side in top))
         print("scanned %d pairs, %d new signal(s)" % (len(universe), len(found)))
     return found
 
