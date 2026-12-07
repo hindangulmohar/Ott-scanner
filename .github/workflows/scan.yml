@@ -11,7 +11,7 @@ on:
       mode:
         description: "what to run"
         required: true
-        default: "test-telegram"
+        default: "dry-run"
         type: choice
         options:
           - test-telegram
