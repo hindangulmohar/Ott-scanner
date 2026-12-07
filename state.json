@@ -19,9 +19,24 @@
     "score": 100.0,
     "side": "SHORT"
   },
+  "MARSCOINUSDT": {
+    "bar_close_time": 1796637599999,
+    "score": 76.7,
+    "side": "SHORT"
+  },
   "MUBUSDT": {
     "bar_close_time": 1796605199999,
     "score": 88.0,
+    "side": "SHORT"
+  },
+  "NVDABUSDT": {
+    "bar_close_time": 1796637599999,
+    "score": 77.1,
+    "side": "SHORT"
+  },
+  "SPCXBUSDT": {
+    "bar_close_time": 1796637599999,
+    "score": 72.4,
     "side": "SHORT"
   },
   "XECUSDT": {
