@@ -1,0 +1,27 @@
+{
+  "ASTERUSDT": {
+    "bar_close_time": 1796605199999,
+    "score": 70.2,
+    "side": "SHORT"
+  },
+  "EULUSDT": {
+    "bar_close_time": 1796605199999,
+    "score": 86.4,
+    "side": "SHORT"
+  },
+  "KORUBUSDT": {
+    "bar_close_time": 1796605199999,
+    "score": 100.0,
+    "side": "SHORT"
+  },
+  "MUBUSDT": {
+    "bar_close_time": 1796605199999,
+    "score": 88.0,
+    "side": "SHORT"
+  },
+  "XECUSDT": {
+    "bar_close_time": 1796605199999,
+    "score": 81.7,
+    "side": "SHORT"
+  }
+}
