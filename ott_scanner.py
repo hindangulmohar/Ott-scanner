@@ -5,6 +5,7 @@ Ott-scanner: major-move scanner for the top N USDT pairs on Binance.
 Runs on 30-minute closed candles with a 4h trend filter, three entry engines:
   breakout   - 20-bar range break with volume and ADX confirmation
   ema_cross  - fresh EMA9/EMA20 cross on Close with volume and trend agreement
+               (score only; it no longer opens trades of its own)
   momentum   - volume spike + price momentum, the faster earlier catch
 Never acts on a forming candle, never emits buy-then-sell for the same pair a bar
 apart, and pushes each signal to Telegram with entry / stop / 1:3 target.
@@ -80,9 +81,16 @@ DEFAULT_CONFIG = {
     "ema_cross_mode": "score",  # score | confirm | off
     "ema_cross_fresh_bars": 4,
     "ema_cross_weight": 18,        # freshness now matters more than before
-    "ema_cross_entry": True,
+    "ema_cross_entry": False,   # OFF: measured as an entry it lost money (see header)
     "ema_cross_entry_volume": 1.5,
     "ema_cross_entry_adx": 20.0,
+    # Z-score: how stretched price is vs its own mean, in standard deviations.
+    # Computed on the signal timeframe and shown on every alert. A reject is off
+    # by default; set zscore_reject (e.g. 2.1) to drop signals already that many
+    # sigma extended in the trade's direction.
+    "zscore_len": 75,
+    "zscore_show": True,
+    "zscore_reject": 0.0,
     "momentum_entry": True,
     "momentum_volume_multiple": 2.8,
     "momentum_change_1": 1.8,       # % move in the signal candle
@@ -343,7 +351,46 @@ def extension_score(close: float, closes, i: int, atr_value, cfg: dict):
         return ext, 0.0
     cost = min(float(cfg.get("extension_penalty", 10.0)), (ext - limit) * 8.0)
     return ext, cost
-  # ------------------------------------------------------------------------- strategy
+
+
+# ------------------------------------------------------------------------- strategy
+
+
+def zscore_at(closes, i: int, n: int = 75):
+    """(close - SMA(n)) / stdev(n) on the signal timeframe, population stdev.
+
+    The same maths as a Z-Score indicator on the chart: how many standard
+    deviations price sits from its own n-bar mean. None until there is history.
+    """
+    if n <= 1 or i < n - 1 or i >= len(closes):
+        return None
+    window = closes[i - n + 1:i + 1]
+    mean = sum(window) / n
+    var = sum((x - mean) ** 2 for x in window) / n
+    sd = var ** 0.5
+    if sd <= 0:
+        return None
+    return (closes[i] - mean) / sd
+
+
+def zscore_line(sig: dict, cfg: dict):
+    """One alert line describing how stretched the pair was at the signal."""
+    if not cfg.get("zscore_show", True):
+        return None
+    z = sig.get("z")
+    if z is None:
+        return None
+    side = sig["side"]
+    stretched = (side == "LONG" and z >= 2.0) or (side == "SHORT" and z <= -2.0)
+    lagging = (side == "LONG" and z <= -1.0) or (side == "SHORT" and z >= 1.0)
+    if stretched:
+        verdict = "already stretched - late entry risk"
+    elif lagging:
+        verdict = "not stretched - room left"
+    else:
+        verdict = "near its mean"
+    return "z       %+.2f sigma  (%d bars, %s) %s" % (
+        z, int(cfg.get("zscore_len", 75)), cfg["signal_interval"], verdict)
 
 
 def has_history(c1h, c4h, cfg: dict) -> bool:
@@ -721,7 +768,9 @@ def momentum_signal_at(c1h, c4h, i: int, cfg: dict):
         "bar_close_time": bar["close_time"],
         "engine": "momentum",
     }
-  # ---------------------------------------------------------------------------- state
+
+
+# ---------------------------------------------------------------------------- state
 
 
 class State:
@@ -839,6 +888,9 @@ def format_signal(s: dict, cfg: dict, leverage: int | None = None) -> str:
         levels += ["", cross_line]
     if flow_line:
         levels += [flow_line]
+    z_line = zscore_line(s, cfg)
+    if z_line:
+        levels += [z_line]
     return "\n".join([
         "%s  %s" % (head, s["symbol"]),
         "quality %.0f/100" % s["score"],
@@ -1019,6 +1071,17 @@ def scan(cfg: dict, dry_run: bool, size: int | None = None, verbose: bool = True
             continue
         sig["symbol"] = sym
         sig["flow"], sig["flow_verdict"] = flow_read(c1h[last], sig["side"])
+        closes = [c["close"] for c in c1h]
+        sig["z"] = zscore_at(closes, last, int(cfg.get("zscore_len", 75)))
+        z_reject = float(cfg.get("zscore_reject", 0) or 0)
+        if z_reject > 0 and sig["z"] is not None:
+            stretched = ((sig["side"] == "LONG" and sig["z"] > z_reject)
+                         or (sig["side"] == "SHORT" and sig["z"] < -z_reject))
+            if stretched:
+                if verbose:
+                    print("  skip   %s %s z %+.2f already extended past %.1f"
+                          % (sym, sig["side"], sig["z"], z_reject))
+                continue
         found.append(sig)
         state.record(sym, sig["side"], sig["bar_close_time"], sig["score"])
         if verbose:
