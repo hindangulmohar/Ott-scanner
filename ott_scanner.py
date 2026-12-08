@@ -59,6 +59,7 @@ OKX_STOCK_PERPS = {"SOXL", "TSLA", "NVDA", "AAPL", "MSFT", "META", "GOOGL", "AMZ
 # Which market the scanner reads. "okx" = USDT perpetual futures (what you trade),
 # "binance" = Binance spot. Switched by config["feed"].
 FEED = {"name": "okx", "base": DEFAULT_BASE, "okx": OKX_BASE}
+SPREADS = {}  # symbol -> bid-ask spread in %, filled while building the universe
 
 
 def set_feed(cfg: dict) -> None:
@@ -132,6 +133,14 @@ DEFAULT_CONFIG = {
     "leverage_used": 10,
     "workers": 8,
     "state_file": "state.json",
+    # chart picture sent with each alert (needs matplotlib in the workflow)
+    "send_charts": True,
+    "chart_bars": 120,
+    # follow-up notes: did the setup fill, hit target, stop, or die?
+    "follow_ups": True,
+    "entry_ttl_bars": 16,     # candles a printed entry stays alive before it expires
+    "open_ttl_bars": 48,      # candles an open trade may run before it is closed at market
+    "max_spread_pct": 0.15,   # skip pairs whose bid-ask is wider than this
 }
 
 
@@ -239,6 +248,12 @@ def okx_universe(base: str, size: int, min_quote_volume: float = 0.0):
             qv = float(t.get("volCcy24h") or 0) * float(t.get("last") or 0)
         except (TypeError, ValueError):
             continue
+        try:
+            bid, ask = float(t.get("bidPx") or 0), float(t.get("askPx") or 0)
+            if bid > 0 and ask > 0:
+                SPREADS[asset + "USDT"] = (ask - bid) / ((ask + bid) / 2) * 100.0
+        except (TypeError, ValueError):
+            pass
         if qv > 0 and qv >= min_quote_volume:
             rows.append((asset + "USDT", qv))
     rows.sort(key=lambda r: r[1], reverse=True)
@@ -987,6 +1002,113 @@ def send_telegram(token: str, chat_id: str, text: str) -> bool:
     return False
 
 
+def send_telegram_photo(token: str, chat_id: str, path: str, caption: str = "") -> bool:
+    """sendPhoto as multipart/form-data, so no extra library is needed."""
+    try:
+        image = Path(path).read_bytes()
+    except OSError:
+        return False
+    boundary = "----ott%d" % int(time.time() * 1000)
+    body = []
+    for name, value in (("chat_id", chat_id), ("caption", caption[:1000])):
+        body.append(("--%s\r\nContent-Disposition: form-data; name=\"%s\"\r\n\r\n%s\r\n"
+                     % (boundary, name, value)).encode())
+    body.append(("--%s\r\nContent-Disposition: form-data; name=\"photo\"; "
+                 "filename=\"chart.png\"\r\nContent-Type: image/png\r\n\r\n"
+                 % boundary).encode())
+    body.append(image)
+    body.append(("\r\n--%s--\r\n" % boundary).encode())
+    payload = b"".join(body)
+    url = "https://api.telegram.org/bot%s/sendPhoto" % token
+    for attempt in range(3):
+        try:
+            req = urllib.request.Request(url, data=payload, headers={
+                "Content-Type": "multipart/form-data; boundary=%s" % boundary})
+            with urllib.request.urlopen(req, timeout=30) as r:
+                if r.status == 200:
+                    return True
+        except urllib.error.HTTPError as e:
+            if e.code == 429:
+                time.sleep(5 * (attempt + 1))
+                continue
+            return False
+        except Exception:
+            time.sleep(2 * (attempt + 1))
+    return False
+
+
+def render_chart(symbol: str, sig: dict, cfg: dict, path: str) -> bool:
+    """The candles, EMA9/20 and the entry / stop / target, drawn next to the alert.
+
+    Returns False (and sends nothing) when matplotlib is missing, so a failed
+    install can never stop a signal.
+    """
+    try:
+        import matplotlib
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+        from matplotlib.patches import Rectangle
+    except Exception:
+        return False
+    try:
+        now = int(time.time() * 1000)
+        bars = [b for b in klines(cfg["base_url"], symbol, cfg["signal_interval"], 300)
+                if b["close_time"] < now][-int(cfg.get("chart_bars", 120)):]
+        if len(bars) < 20:
+            return False
+        closes = [b["close"] for b in bars]
+        e_fast = ema(closes, int(cfg.get("ema_cross_fast", 9)))
+        e_slow = ema(closes, int(cfg.get("ema_cross_slow", 20)))
+        fig, ax = plt.subplots(figsize=(11, 5.8), dpi=100)
+        fig.patch.set_facecolor("#11151c")
+        ax.set_facecolor("#11151c")
+        for i, b in enumerate(bars):
+            colour = "#26a69a" if b["close"] >= b["open"] else "#ef5350"
+            ax.plot([i, i], [b["low"], b["high"]], color=colour, lw=0.9, zorder=2)
+            lo, hi = min(b["open"], b["close"]), max(b["open"], b["close"])
+            ax.add_patch(Rectangle((i - 0.35, lo), 0.7, max(hi - lo, 1e-12),
+                                   color=colour, zorder=3))
+        ax.plot(range(len(bars)), e_fast, color="#2196f3", lw=1.2,
+                label="EMA%d" % int(cfg.get("ema_cross_fast", 9)))
+        ax.plot(range(len(bars)), e_slow, color="#ff9800", lw=1.2,
+                label="EMA%d" % int(cfg.get("ema_cross_slow", 20)))
+        right = len(bars) + 8
+        for level, name, colour, style in ((sig["entry"], "entry", "#ffffff", "--"),
+                                           (sig["stop"], "stop", "#ef5350", "-"),
+                                           (sig["target"], "target", "#26a69a", "-")):
+            ax.plot([len(bars) - 15, right], [level, level], color=colour,
+                    lw=1.1, ls=style, alpha=0.9)
+            ax.text(right, level, " " + name, color=colour, va="center", fontsize=8)
+        ax.axhspan(min(sig["entry"], sig["stop"]), max(sig["entry"], sig["stop"]),
+                   color="#ffffff", alpha=0.05)
+        ax.set_title("%s  %s  (%s)  score %.0f  |  %s"
+                     % (symbol, sig["side"], cfg["signal_interval"], sig["score"],
+                        str(sig.get("engine", "")).upper()),
+                     fontsize=11, loc="left", color="#eeeeee")
+        ax.set_xlim(-1, right + 6)
+        ax.grid(alpha=0.15)
+        ax.tick_params(labelsize=8, colors="#bbbbbb")
+        for spine in ax.spines.values():
+            spine.set_color("#333333")
+        ax.legend(loc="upper left", fontsize=8, framealpha=0.15, labelcolor="#dddddd")
+        ticks = [i for i in (0, 20, 40, 60, 80, 100, len(bars) - 1) if i < len(bars)]
+        ax.set_xticks(ticks)
+        ax.set_xticklabels([datetime.fromtimestamp(bars[i]["open_time"] / 1000, IST)
+                            .strftime("%d %b %H:%M") for i in ticks])
+        fig.text(0.01, 0.01, "closed %s candles, IST" % cfg["signal_interval"],
+                 fontsize=7, color="#777777")
+        fig.tight_layout()
+        fig.savefig(path, facecolor="#11151c")
+        plt.close(fig)
+        return True
+    except Exception:
+        try:
+            plt.close("all")
+        except Exception:
+            pass
+        return False
+
+
 def format_signal(s: dict, cfg: dict, leverage: int | None = None) -> str:
     rr = cfg["reward_risk"]
     leverage = leverage or int(cfg.get("leverage_used", 10))
@@ -1080,6 +1202,12 @@ def build_universe(base: str, size: int, min_quote_volume: float = 0.0):
             qv = float(t["quoteVolume"])
         except (KeyError, ValueError):
             continue
+        try:
+            bid, ask = float(t.get("bidPrice") or 0), float(t.get("askPrice") or 0)
+            if bid > 0 and ask > 0:
+                SPREADS[sym] = (ask - bid) / ((ask + bid) / 2) * 100.0
+        except (TypeError, ValueError):
+            pass
         if qv > 0 and qv >= min_quote_volume:
             rows.append((sym, qv))
     rows.sort(key=lambda r: r[1], reverse=True)
@@ -1181,6 +1309,169 @@ def quiet_report(cfg: dict, results) -> tuple:
     return stages, near
 
 
+def record_setup(state, sig: dict) -> None:
+    """Keep each printed setup so later runs can say how it ended."""
+    setups = state.data.setdefault("__setups__", [])
+    for old in setups:
+        if old["symbol"] == sig["symbol"] and old["created"] == sig["bar_close_time"]:
+            return
+    setups.append({
+        "symbol": sig["symbol"],
+        "side": sig["side"],
+        "engine": sig.get("engine", "breakout"),
+        "entry": sig["entry"],
+        "stop": sig["stop"],
+        "target": sig["target"],
+        "stop_dist": sig["stop_dist"],
+        "score": sig["score"],
+        "created": sig["bar_close_time"],
+        "status": "waiting",
+        "bars": 0,
+    })
+    state.data["__setups__"] = setups[-60:]
+
+
+def record_result(state, setup: dict, result: str, r: float) -> None:
+    """Append one finished setup to the running record the scoreboard reads."""
+    history = state.data.setdefault("__history__", [])
+    history.append({
+        "symbol": setup["symbol"],
+        "side": setup["side"],
+        "engine": setup.get("engine", ""),
+        "result": result,
+        "r": round(r, 2),
+        "score": setup.get("score", 0),
+        "closed": int(time.time() * 1000),
+    })
+    state.data["__history__"] = history[-500:]
+
+
+def update_setups(cfg: dict, state, dry_run: bool, verbose: bool = True) -> int:
+    """Walk every printed setup forward on the exchange's own candles.
+
+    Sends one short note when something ends:
+      entry missed  - price gapped past the stop before it ever filled (the KORU case)
+      expired       - never filled while the entry was live
+      target / stop - the trade reached its 1:3 target or its stop
+      closed        - still open after open_ttl_bars, closed at the last price
+    Returns how many notes went out.
+    """
+    if not cfg.get("follow_ups", True):
+        return 0
+    setups = state.data.get("__setups__") or []
+    if not setups:
+        return 0
+    ttl = int(cfg.get("entry_ttl_bars", 16))
+    open_ttl = int(cfg.get("open_ttl_bars", 48))
+    bar_ms = interval_ms(cfg["signal_interval"])
+    rr = float(cfg["reward_risk"])
+    now = int(time.time() * 1000)
+    token, chat = tg_token(), tg_chat()
+    sent = 0
+    for setup in setups:
+        if setup["status"] in ("target", "stopped", "invalid", "expired", "closed"):
+            continue
+        try:
+            bars = [b for b in klines(cfg["base_url"], setup["symbol"], cfg["signal_interval"], 300)
+                    if setup["created"] < b["close_time"] < now]
+        except Exception:
+            continue
+        if not bars:
+            continue
+        note = None
+        for bar in bars:
+            long_side = setup["side"] == "LONG"
+            if setup["status"] == "waiting":
+                setup["bars"] = max(0, (bar["close_time"] - setup["created"]) // bar_ms)
+                touched_entry = (bar["high"] >= setup["entry"] if long_side
+                                 else bar["low"] <= setup["entry"])
+                past_stop = (bar["low"] <= setup["stop"] if long_side
+                             else bar["high"] >= setup["stop"])
+                if past_stop and not touched_entry:
+                    setup["status"] = "invalid"
+                    record_result(state, setup, "missed", 0.0)
+                    note = ("%s %s - entry missed. Price went straight past the stop (%.8g) "
+                            "before it filled, so there was nothing to take. Skip it."
+                            % (setup["symbol"], setup["side"], setup["stop"]))
+                    break
+                if touched_entry:
+                    setup["status"] = "open"
+                    setup["filled_at"] = bar["close_time"]
+                    continue
+                if setup["bars"] >= ttl:
+                    setup["status"] = "expired"
+                    record_result(state, setup, "expired", 0.0)
+                    note = ("%s %s - never filled after %d candles. Entry is dead, ignore it."
+                            % (setup["symbol"], setup["side"], setup["bars"]))
+                    break
+            elif setup["status"] == "open":
+                setup["bars"] = max(0, (bar["close_time"] - setup["filled_at"]) // bar_ms)
+                hit_stop = (bar["low"] <= setup["stop"] if long_side
+                            else bar["high"] >= setup["stop"])
+                hit_target = (bar["high"] >= setup["target"] if long_side
+                              else bar["low"] <= setup["target"])
+                if hit_stop:
+                    setup["status"] = "stopped"
+                    record_result(state, setup, "stopped", -1.0)
+                    note = ("%s %s - stopped out at %.8g. -1R."
+                            % (setup["symbol"], setup["side"], setup["stop"]))
+                    break
+                if hit_target:
+                    setup["status"] = "target"
+                    record_result(state, setup, "target", rr)
+                    note = ("%s %s - target hit at %.8g. +%gR."
+                            % (setup["symbol"], setup["side"], setup["target"], rr))
+                    break
+                if setup["bars"] >= open_ttl:
+                    setup["status"] = "closed"
+                    move = (bar["close"] - setup["entry"]) / setup["stop_dist"]
+                    r_mult = move if long_side else -move
+                    record_result(state, setup, "closed", r_mult)
+                    note = ("%s %s - closed after %d candles at %.8g, %+.1fR."
+                            % (setup["symbol"], setup["side"], setup["bars"],
+                               bar["close"], r_mult))
+                    break
+        if note:
+            sent += 1
+            if not dry_run and token and chat:
+                send_telegram(token, chat, note)
+                time.sleep(0.4)
+            if verbose:
+                print("  follow-up: " + note)
+    return sent
+
+
+def scoreboard_text(state, cfg: dict) -> str:
+    """How the alerts actually did: last 24h and last 7 days, in R."""
+    history = state.data.get("__history__") or []
+    if not history:
+        return ("no closed setups yet - the scoreboard fills in as alerts play out "
+                "(target, stop or expired).")
+    now = int(time.time() * 1000)
+    day = 24 * 3600 * 1000
+    open_setups = [x for x in (state.data.get("__setups__") or [])
+                   if x["status"] in ("waiting", "open")]
+    lines = ["how the alerts did"]
+    for label, span in (("last 24h", day), ("last 7 days", 7 * day)):
+        rows = [h for h in history if now - h["closed"] <= span]
+        if not rows:
+            lines.append("%s: nothing closed yet" % label)
+            continue
+        trades = [h for h in rows if h["result"] in ("target", "stopped", "closed")]
+        wins = sum(1 for h in trades if h["r"] > 0)
+        total_r = sum(h["r"] for h in trades)
+        rate = (100.0 * wins / len(trades)) if trades else 0.0
+        lines.append("%s: %d alerts, %d filled, %d target, %d stopped, %d never filled"
+                     % (label, len(rows), len(trades),
+                        sum(1 for h in rows if h["result"] == "target"),
+                        sum(1 for h in rows if h["result"] == "stopped"),
+                        sum(1 for h in rows if h["result"] in ("expired", "missed"))))
+        lines.append("   win rate %.0f%% on filled setups, %+.1fR total" % (rate, total_r))
+    if open_setups:
+        lines.append("%d still live (waiting or open)" % len(open_setups))
+    return "\n".join(lines)
+
+
 def scan(cfg: dict, dry_run: bool, size: int | None = None, verbose: bool = True):
     base = cfg["base_url"]
     universe = build_universe(base, size or cfg["universe_size"],
@@ -1202,8 +1493,13 @@ def scan(cfg: dict, dry_run: bool, size: int | None = None, verbose: bool = True
                 print("  ! data error %s" % e)
 
     with_data = 0
+    spread_skips = 0
     for sym, c1h, c4h in results:
         if not has_history(c1h, c4h, cfg):
+            continue
+        spread = SPREADS.get(sym)
+        if spread is not None and spread > float(cfg.get("max_spread_pct", 0.15)):
+            spread_skips += 1
             continue
         with_data += 1
         last = len(c1h) - 1
@@ -1241,12 +1537,26 @@ def scan(cfg: dict, dry_run: bool, size: int | None = None, verbose: bool = True
         if verbose:
             print("  SIGNAL %s %s %s score %.0f"
                   % (sym, sig["side"], sig.get("engine", "breakout"), sig["score"]))
+        text = format_signal(sig, cfg)
         if not dry_run:
             token = tg_token()
             chat = tg_chat()
             if token and chat:
-                send_telegram(token, chat, format_signal(sig, cfg))
+                delivered = False
+                if cfg.get("send_charts", True):
+                    chart_path = "chart_%s.png" % sym
+                    if render_chart(sym, sig, cfg, chart_path):
+                        delivered = send_telegram_photo(token, chat, chart_path, text)
+                        try:
+                            os.remove(chart_path)
+                        except OSError:
+                            pass
+                if not delivered:
+                    send_telegram(token, chat, text)
                 time.sleep(0.4)
+            record_setup(state, sig)
+
+    update_setups(cfg, state, dry_run, verbose)
 
     quiet = None
     due = heartbeat_slot(cfg.get("heartbeat_hours", 0))
@@ -1277,6 +1587,8 @@ def scan(cfg: dict, dry_run: bool, size: int | None = None, verbose: bool = True
                 top = sorted(quiet[1], reverse=True)[:5]
                 print("closest: " + ", ".join("%s %s %.0f" % (sym, side, score)
                                               for score, sym, side in top))
+        if spread_skips:
+            print("skipped %d pair(s) on a wide bid-ask spread" % spread_skips)
         print("scanned %d pairs, %d new signal(s)" % (len(universe), len(found)))
     return found
 
@@ -1453,6 +1765,7 @@ def main() -> None:
 
     if args.digest:
         text = movers_digest(cfg["base_url"])
+        text = text + "\n\n" + scoreboard_text(State(cfg["state_file"]), cfg)
         token = tg_token()
         chat = tg_chat()
         if token and chat and not args.dry_run:
