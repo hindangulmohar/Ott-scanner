@@ -4,8 +4,13 @@ run-name: ott-scanner ${{ github.event.inputs.mode || 'scan' }}
 
 on:
   schedule:
-    # every 30 minutes, 3 minutes after each 30m candle closes (IST = UTC+5:30)
-    - cron: "3,33 * * * *"
+    # GitHub's scheduler drops and delays scheduled runs badly: measured over
+    # 130 hours, a "3,33 * * * *" request (2/hour) was actually delivered at
+    # 0.77/hour, median gap 67 min, worst 166 min - so half the 30m candles
+    # were never scanned. Asking every 10 minutes buys back roughly one scan
+    # per candle. Repeat runs are harmless: state.json stops the same candle
+    # ever being signalled twice.
+    - cron: "*/10 * * * *"
     # daily movers digest at 03:30 UTC = 09:00 IST
     - cron: "30 3 * * *"
   workflow_dispatch:
@@ -25,6 +30,7 @@ on:
           - dry-run
           - ema-cross
           - digest
+          - movers
 
 permissions:
   contents: write
@@ -62,8 +68,16 @@ jobs:
             dry-run)       python ott_scanner.py --dry-run ;;
             ema-cross)     python ott_scanner.py --ema-cross --cross-bars 2 ;;
             digest)        python ott_scanner.py --digest ;;
+            movers)        python mover_alert.py ;;
             *)             python ott_scanner.py ;;
           esac
+
+      - name: Big movers (informational, no stop or target)
+        if: github.event_name != 'schedule' || github.event.schedule != '30 3 * * *'
+        env:
+          TG_TOKEN: ${{ secrets.TG_TOKEN }}
+          TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+        run: python mover_alert.py || echo "mover check failed - scans unaffected"
 
       - name: Daily movers digest
         if: github.event_name == 'schedule' && github.event.schedule == '30 3 * * *'
@@ -77,17 +91,17 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GH_TOKEN }}
         run: |
-          if [ ! -f state.json ]; then
-            echo "no state.json yet"
+          if [ ! -f state.json ] && [ ! -f movers_state.json ]; then
+            echo "no state files yet"
             exit 0
           fi
-          if [ -z "$(git status --porcelain state.json)" ]; then
+          git add state.json movers_state.json 2>/dev/null || true
+          if git diff --cached --quiet; then
             echo "state unchanged"
             exit 0
           fi
           git config user.name "ott-scanner"
           git config user.email "ott-scanner@users.noreply.github.com"
-          git add state.json
           git commit -m "state: record sent signals [skip ci]"
           if [ -n "$GH_TOKEN" ]; then
             git push "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "HEAD:${GITHUB_REF_NAME}" \
