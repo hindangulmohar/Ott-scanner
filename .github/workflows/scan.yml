@@ -46,6 +46,8 @@ jobs:
           TG_TOKEN: ${{ secrets.TG_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
         run: |
+          python -m pip install --quiet --disable-pip-version-check matplotlib \
+            || echo "matplotlib missing - alerts go out as text only"
           case "${{ github.event.inputs.mode }}" in
             test-telegram) python ott_scanner.py --test-telegram ;;
             dry-run)       python ott_scanner.py --dry-run ;;
