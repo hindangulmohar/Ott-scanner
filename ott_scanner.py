@@ -1,6 +1,10 @@
 #!/usr/bin/env python3
 """
-Ott-scanner: major-move scanner for the top N USDT pairs on Binance.
+Ott-scanner: major-move scanner for the top N USDT perpetuals (OKX by default).
+
+Feed is switchable in config: "feed": "okx" reads USDT-margined perpetual futures,
+"feed": "binance" reads Binance spot. Binance's futures API refuses requests from
+GitHub's servers, so perps come from OKX, which is public and needs no key.
 
 Runs on 30-minute closed candles with a 4h trend filter, three entry engines:
   breakout   - 20-bar range break with volume and ADX confirmation
@@ -46,6 +50,22 @@ def interval_ms(interval: str) -> int:
     return INTERVAL_MINUTES.get(interval, 60) * 60_000
 
 DEFAULT_BASE = "https://data-api.binance.vision"  # public market data mirror, no API key
+OKX_BASE = "https://www.okx.com"                 # USDT-margined perpetuals, public data, no key
+OKX_BAR = {"1m": "1m", "3m": "3m", "5m": "5m", "15m": "15m", "30m": "30m", "1h": "1H",
+           "2h": "2H", "4h": "4H", "6h": "6H", "8h": "8H", "12h": "12H", "1d": "1D"}
+OKX_STOCK_PERPS = {"SOXL", "TSLA", "NVDA", "AAPL", "MSFT", "META", "GOOGL", "AMZN",
+                   "SPY", "QQQ", "COIN", "MSTR", "PLTR", "CRCL", "HOOD", "INTC"}
+
+# Which market the scanner reads. "okx" = USDT perpetual futures (what you trade),
+# "binance" = Binance spot. Switched by config["feed"].
+FEED = {"name": "okx", "base": DEFAULT_BASE, "okx": OKX_BASE}
+
+
+def set_feed(cfg: dict) -> None:
+    """Point every data function at the configured venue."""
+    FEED["name"] = (cfg.get("feed") or "okx").lower()
+    FEED["base"] = cfg.get("base_url") or DEFAULT_BASE
+    FEED["okx"] = cfg.get("okx_base") or OKX_BASE
 STABLE_BASES = {
     "USDT", "USDC", "BUSD", "FDUSD", "TUSD", "DAI", "USDP", "EUR", "GBP", "AEUR",
     "USD", "RLUSD", "RWUSD", "USTC", "GHO", "USDY", "U", "TRY", "BRL",
@@ -54,7 +74,9 @@ STABLE_BASES = {
 LEVERAGED_MARKERS = ("UP", "DOWN", "BULL", "BEAR", "3L", "3S", "5L", "5S")
 
 DEFAULT_CONFIG = {
+    "feed": "okx",                 # okx = USDT perpetuals, binance = spot
     "base_url": DEFAULT_BASE,
+    "okx_base": OKX_BASE,
     "universe_size": 200,
     "signal_interval": "30m",  # the candle a signal fires on
     "trend_interval": "4h",    # higher-timeframe filter
@@ -145,7 +167,87 @@ def http_json(url: str, tries: int = 4, pause: float = 2.0):
     raise RuntimeError("GET failed: %s: %s" % (url, last))
 
 
+def okx_inst(symbol: str) -> str:
+    """BTCUSDT -> BTC-USDT-SWAP."""
+    if symbol.endswith("-USDT-SWAP"):
+        return symbol
+    return symbol[:-4] + "-USDT-SWAP" if symbol.endswith("USDT") else symbol
+
+
+def okx_klines(base: str, symbol: str, interval: str, limit: int = 500):
+    """OKX candles, oldest first, in the same shape the Binance reader returns.
+
+    OKX caps a page at 300 candles, so long windows are paged backwards with
+    `after`. Taker buy volume is not published per candle there, so the flow line
+    reads "no data" on this feed instead of guessing.
+    """
+    inst = okx_inst(symbol)
+    bar = OKX_BAR.get(interval, "30m")
+    want = max(1, int(limit or 300))
+    pages = []
+    after = None
+    while sum(len(p) for p in pages) < want:
+        q = {"instId": inst, "bar": bar,
+             "limit": str(min(300, want - sum(len(p) for p in pages)))}
+        if after:
+            q["after"] = str(after)
+        d = http_json(base + "/api/v5/market/candles?" + urllib.parse.urlencode(q))
+        data = d.get("data") or []
+        if not data:
+            break
+        pages.append(data)
+        after = int(data[-1][0])
+        if len(data) < 300:
+            break
+    rows = sorted((k for page in pages for k in page), key=lambda k: int(k[0]))[-want:]
+    step = interval_ms(interval)
+    out = []
+    for k in rows:
+        ts = int(k[0])
+        out.append({
+            "open_time": ts,
+            "open": float(k[1]),
+            "high": float(k[2]),
+            "low": float(k[3]),
+            "close": float(k[4]),
+            "volume": float(k[5]),
+            "quote_volume": float(k[7] or 0),
+            "taker_buy_quote": 0.0,
+            "close_time": ts + step - 1,
+        })
+    return out
+
+
+def okx_universe(base: str, size: int, min_quote_volume: float = 0.0):
+    """Top USDT perpetuals by 24h turnover, live contracts only."""
+    info = http_json(base + "/api/v5/public/instruments?instType=SWAP")
+    # instCategory: "1" crypto, "3" tokenised stocks / pre-IPO, "4" commodities.
+    live = {i["instId"] for i in info.get("data", [])
+            if i.get("state") == "live" and i.get("instCategory", "1") == "1"}
+    tick = http_json(base + "/api/v5/market/tickers?instType=SWAP")
+    rows = []
+    for t in tick.get("data", []):
+        inst = t.get("instId", "")
+        if inst not in live or not inst.endswith("-USDT-SWAP"):
+            continue
+        asset = inst.split("-")[0]
+        if asset in STABLE_BASES or asset in OKX_STOCK_PERPS:
+            continue
+        if any(asset.endswith(m) for m in LEVERAGED_MARKERS):
+            continue
+        try:
+            qv = float(t.get("volCcy24h") or 0) * float(t.get("last") or 0)
+        except (TypeError, ValueError):
+            continue
+        if qv > 0 and qv >= min_quote_volume:
+            rows.append((asset + "USDT", qv))
+    rows.sort(key=lambda r: r[1], reverse=True)
+    return [r[0] for r in rows[:size]]
+
+
 def klines(base: str, symbol: str, interval: str, limit: int = 500, start_ms: int | None = None):
+    if FEED["name"] == "okx":
+        return okx_klines(FEED["okx"], symbol, interval, limit)
     q = {"symbol": symbol, "interval": interval, "limit": limit}
     if start_ms:
         q["startTime"] = start_ms
@@ -183,15 +285,60 @@ def taker_flow(bar: dict):
     return buy / sell
 
 
+def flow_verdict(ratio: float, side: str) -> str:
+    """confirms / against / balanced, from a taker buy-to-sell ratio."""
+    if abs(ratio - 1.0) <= 0.05:
+        return "balanced"
+    buyers = ratio > 1.0
+    return "confirms" if (side == "LONG") == buyers else "against"
+
+
 def flow_read(bar: dict, side: str):
     """(ratio, verdict) where verdict is confirms / against / flat."""
     r = taker_flow(bar)
     if r is None:
         return None, "no data"
-    if abs(r - 1.0) <= 0.05:
-        return r, "balanced"
-    buyers = r > 1.0
-    return r, ("confirms" if (side == "LONG") == buyers else "against")
+    return r, flow_verdict(r, side)
+
+
+def okx_taker_flow(asset: str, close_time_ms: int, interval: str, side: str, base: str):
+    """Taker buy/sell ratio for one candle, from OKX's public taker-volume stat.
+
+    OKX publishes no taker split inside a candle, but it does publish bought and
+    sold volume in 5-minute buckets per currency across its contracts. Summing the
+    buckets that cover the signal candle gives the same buy/sell ratio the spot
+    feed used to. Only six hours of it are served, and it is not per-instrument,
+    so the line is informational: recorded on the alert, never used to filter.
+    Returns (ratio, verdict) or (None, "no data") on any failure.
+    """
+    level = interval_ms(interval)
+    hi = close_time_ms + 1
+    lo = hi - level
+    q = {"ccy": asset, "instType": "CONTRACTS", "granularity": "5m"}
+    url = base + "/api/v5/rubik/stat/taker-volume?" + urllib.parse.urlencode(q)
+    rows = None
+    for attempt in range(3):
+        try:
+            rows = http_json(url, tries=1, pause=0.5).get("data") or []
+            break
+        except urllib.error.HTTPError as e:
+            if e.code in (418, 429):
+                time.sleep(2.0 * (attempt + 1))
+                continue
+            return None, "no data"
+        except Exception:
+            return None, "no data"
+    if not rows:
+        return None, "no data"
+    buckets = [r for r in rows if lo <= int(r[0]) < hi]
+    if len(buckets) < 4:  # a partial read is not worth a number
+        return None, "no data"
+    sell = sum(float(r[1]) for r in buckets)
+    buy = sum(float(r[2]) for r in buckets)
+    if sell <= 0 or buy <= 0:
+        return None, "no data"
+    ratio = buy / sell
+    return ratio, flow_verdict(ratio, side)
 
 
 # ----------------------------------------------------------------------- indicators
@@ -872,7 +1019,7 @@ def format_signal(s: dict, cfg: dict, leverage: int | None = None) -> str:
         setup = "breakout"
     flow_line = None
     if s.get("flow") is not None:
-        flow_line = "flow    taker %.2f  (%s - %s)  [trial: recorded, not filtered]" % (
+        flow_line = "flow    taker %.2f  (%s - %s)  [OKX taker vol, display only]" % (
             s["flow"], "buyers in control" if s["flow"] > 1.0 else "sellers in control",
             s.get("flow_verdict", "no data"))
     levels = [
@@ -913,6 +1060,8 @@ def format_signal(s: dict, cfg: dict, leverage: int | None = None) -> str:
 
 
 def build_universe(base: str, size: int, min_quote_volume: float = 0.0):
+    if FEED["name"] == "okx":
+        return okx_universe(FEED["okx"], size, min_quote_volume)
     info = http_json(base + "/api/v3/exchangeInfo")
     tradable = {s["symbol"] for s in info["symbols"]
                 if s["quoteAsset"] == "USDT" and s["status"] == "TRADING"}
@@ -1070,7 +1219,12 @@ def scan(cfg: dict, dry_run: bool, size: int | None = None, verbose: bool = True
         if not state.allows(sym, sig["side"], sig["bar_close_time"], bar_ms, cfg):
             continue
         sig["symbol"] = sym
-        sig["flow"], sig["flow_verdict"] = flow_read(c1h[last], sig["side"])
+        if FEED["name"] == "okx":
+            sig["flow"], sig["flow_verdict"] = okx_taker_flow(
+                sym[:-4], sig["bar_close_time"], cfg["signal_interval"],
+                sig["side"], FEED["okx"])
+        else:
+            sig["flow"], sig["flow_verdict"] = flow_read(c1h[last], sig["side"])
         closes = [c["close"] for c in c1h]
         sig["z"] = zscore_at(closes, last, int(cfg.get("zscore_len", 75)))
         z_reject = float(cfg.get("zscore_reject", 0) or 0)
@@ -1197,8 +1351,46 @@ def ema_cross_scan(cfg: dict, size: int | None = None, bars: int = 2,
     return text, rows
 
 
+def okx_movers(min_volume: float = 20_000_000, top: int = 10) -> str:
+    """24h movers among liquid USDT perpetuals - context for the day, not a signal."""
+    info = http_json(FEED["okx"] + "/api/v5/public/instruments?instType=SWAP")
+    crypto = {i["instId"] for i in info.get("data", [])
+              if i.get("instCategory", "1") == "1"}
+    tick = http_json(FEED["okx"] + "/api/v5/market/tickers?instType=SWAP")
+    rows = []
+    for t in tick.get("data", []):
+        inst = t.get("instId", "")
+        if not inst.endswith("-USDT-SWAP") or inst not in crypto:
+            continue
+        asset = inst.split("-")[0]
+        if asset in STABLE_BASES or asset in OKX_STOCK_PERPS:
+            continue
+        if any(asset.endswith(m) for m in LEVERAGED_MARKERS):
+            continue
+        try:
+            last = float(t.get("last") or 0)
+            opn = float(t.get("open24h") or 0)
+            qv = float(t.get("volCcy24h") or 0) * last
+        except (TypeError, ValueError):
+            continue
+        if not last or not opn:
+            continue
+        if qv >= min_volume:
+            rows.append((asset + "USDT", (last - opn) / opn * 100.0, qv))
+    ups = sorted(rows, key=lambda r: -r[1])[:top]
+    downs = sorted(rows, key=lambda r: r[1])[:top]
+    out = ["24h movers (USDT perps, volume over $%dM) - %s"
+           % (int(min_volume / 1e6), ist_str(None, "%d %b %Y %H:%M")), "", "UP"]
+    out += ["  %-12s %+6.1f%%   $%4.0fM" % (s, c, q / 1e6) for s, c, q in ups]
+    out += ["", "DOWN"]
+    out += ["  %-12s %+6.1f%%   $%4.0fM" % (s, c, q / 1e6) for s, c, q in downs]
+    return "\n".join(out)
+
+
 def movers_digest(base: str, min_volume: float = 20_000_000, top: int = 10) -> str:
     """24h movers among liquid USDT pairs - context for the day, not a signal."""
+    if FEED["name"] == "okx":
+        return okx_movers(min_volume, top)
     tickers = http_json(base + "/api/v3/ticker/24hr")
     rows = []
     for t in tickers:
@@ -1239,6 +1431,9 @@ def load_config(path: str | None = None) -> dict:
         cfg.update(json.loads(p.read_text()))
     if os.environ.get("BINANCE_BASE"):
         cfg["base_url"] = os.environ["BINANCE_BASE"]
+    if os.environ.get("SCANNER_FEED"):
+        cfg["feed"] = os.environ["SCANNER_FEED"]
+    set_feed(cfg)
     return cfg
 
 
