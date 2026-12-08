@@ -1,5 +1,7 @@
 name: ott-scanner
 
+run-name: ott-scanner ${{ github.event.inputs.mode || 'scan' }}
+
 on:
   schedule:
     # every 30 minutes, 3 minutes after each 30m candle closes (IST = UTC+5:30)
@@ -9,14 +11,18 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: "what to run"
+        description: "what to run (scan = normal 30m scan)"
         required: true
-        default: "test-telegram"
+        # IMPORTANT: keep this as 'scan'. Anything that fires this workflow
+        # without sending inputs (scripts, cron services, API calls) gets this
+        # default - and with 'test-telegram' here that meant a "wired up"
+        # message every 30 minutes.
+        default: "scan"
         type: choice
         options:
+          - scan
           - test-telegram
           - dry-run
-          - scan
           - ema-cross
           - digest
 
@@ -45,10 +51,13 @@ jobs:
         env:
           TG_TOKEN: ${{ secrets.TG_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+          MODE: ${{ github.event.inputs.mode }}
         run: |
+          echo "event: ${{ github.event_name }} | mode: ${MODE:-<none>}"
+          pip_mode="${MODE:-scan}"
           python -m pip install --quiet --disable-pip-version-check matplotlib \
             || echo "matplotlib missing - alerts go out as text only"
-          case "${{ github.event.inputs.mode }}" in
+          case "$pip_mode" in
             test-telegram) python ott_scanner.py --test-telegram ;;
             dry-run)       python ott_scanner.py --dry-run ;;
             ema-cross)     python ott_scanner.py --ema-cross --cross-bars 2 ;;
