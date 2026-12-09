@@ -63,6 +63,15 @@
       "score": 76.0,
       "side": "SHORT",
       "symbol": "CASHCATUSDT"
+    },
+    {
+      "closed": 1796806934367,
+      "engine": "breakout",
+      "r": -1.0,
+      "result": "stopped",
+      "score": 92.2,
+      "side": "SHORT",
+      "symbol": "KAITOUSDT"
     }
   ],
   "__meta__": {
@@ -84,14 +93,14 @@
       "target": 0.0413079645755527
     },
     {
-      "bars": 2,
+      "bars": 3,
       "created": 1796799599999,
       "engine": "breakout",
       "entry": 0.1122,
       "filled_at": 1796801399999,
       "score": 92.2,
       "side": "SHORT",
-      "status": "open",
+      "status": "stopped",
       "stop": 0.11402921482336592,
       "stop_dist": 0.0018292148233659267,
       "symbol": "KAITOUSDT",
