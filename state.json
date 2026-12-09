@@ -1,4 +1,9 @@
 {
+  "ARBUSDT": {
+    "bar_close_time": 1796817599999,
+    "score": 73.4,
+    "side": "SHORT"
+  },
   "ASTERUSDT": {
     "bar_close_time": 1796605199999,
     "score": 70.2,
@@ -105,6 +110,19 @@
       "stop_dist": 0.0018292148233659267,
       "symbol": "KAITOUSDT",
       "target": 0.10671235552990221
+    },
+    {
+      "bars": 0,
+      "created": 1796817599999,
+      "engine": "breakout",
+      "entry": 0.09989,
+      "score": 73.4,
+      "side": "SHORT",
+      "status": "waiting",
+      "stop": 0.10132647516663748,
+      "stop_dist": 0.0014364751666374716,
+      "symbol": "ARBUSDT",
+      "target": 0.0955805745000876
     }
   ]
 }
