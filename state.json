@@ -121,6 +121,24 @@
       "score": 73.4,
       "side": "SHORT",
       "symbol": "ARBUSDT"
+    },
+    {
+      "closed": 1796848332899,
+      "engine": "breakout",
+      "r": -1.0,
+      "result": "stopped",
+      "score": 85.8,
+      "side": "SHORT",
+      "symbol": "DOGEUSDT"
+    },
+    {
+      "closed": 1796848335174,
+      "engine": "breakout",
+      "r": -1.0,
+      "result": "stopped",
+      "score": 80.1,
+      "side": "SHORT",
+      "symbol": "DASHUSDT"
     }
   ],
   "__meta__": {
@@ -170,21 +188,21 @@
       "target": 0.0955805745000876
     },
     {
-      "bars": 0,
+      "bars": 1,
       "created": 1796844599999,
       "engine": "breakout",
       "entry": 0.04829,
       "filled_at": 1796846399999,
       "score": 85.8,
       "side": "SHORT",
-      "status": "open",
+      "status": "stopped",
       "stop": 0.049054415818846495,
       "stop_dist": 0.000764415818846497,
       "symbol": "DOGEUSDT",
       "target": 0.04599675254346051
     },
     {
-      "bars": 0,
+      "bars": 1,
       "created": 1796844599999,
       "engine": "momentum",
       "entry": 0.5857,
@@ -198,7 +216,7 @@
       "target": 0.5396524983705301
     },
     {
-      "bars": 0,
+      "bars": 1,
       "created": 1796844599999,
       "engine": "breakout",
       "entry": 35.32,
@@ -212,7 +230,7 @@
       "target": 33.797297037064425
     },
     {
-      "bars": 0,
+      "bars": 1,
       "created": 1796844599999,
       "engine": "breakout",
       "entry": 5.072,
@@ -226,7 +244,7 @@
       "target": 4.776604711023316
     },
     {
-      "bars": 0,
+      "bars": 1,
       "created": 1796844599999,
       "engine": "breakout",
       "entry": 3.282e-06,
@@ -240,7 +258,7 @@
       "target": 3.1601107620481736e-06
     },
     {
-      "bars": 0,
+      "bars": 1,
       "created": 1796844599999,
       "engine": "momentum",
       "entry": 4.602,
@@ -254,14 +272,14 @@
       "target": 4.2591652961600674
     },
     {
-      "bars": 0,
+      "bars": 1,
       "created": 1796844599999,
       "engine": "breakout",
       "entry": 28.64,
       "filled_at": 1796846399999,
       "score": 80.1,
       "side": "SHORT",
-      "status": "open",
+      "status": "stopped",
       "stop": 29.06067946928883,
       "stop_dist": 0.4206794692888298,
       "symbol": "DASHUSDT",
