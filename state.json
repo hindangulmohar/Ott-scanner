@@ -19,6 +19,11 @@
     "score": 90.8,
     "side": "SHORT"
   },
+  "KAITOUSDT": {
+    "bar_close_time": 1796799599999,
+    "score": 92.2,
+    "side": "SHORT"
+  },
   "KORUBUSDT": {
     "bar_close_time": 1796605199999,
     "score": 100.0,
@@ -49,23 +54,47 @@
     "score": 81.7,
     "side": "SHORT"
   },
+  "__history__": [
+    {
+      "closed": 1796799973922,
+      "engine": "breakout",
+      "r": -1.0,
+      "result": "stopped",
+      "score": 76.0,
+      "side": "SHORT",
+      "symbol": "CASHCATUSDT"
+    }
+  ],
   "__meta__": {
     "last_heartbeat": 1796799070365
   },
   "__setups__": [
     {
-      "bars": 9,
+      "bars": 10,
       "created": 1796779799999,
       "engine": "breakout",
       "entry": 0.04445,
       "filled_at": 1796781599999,
       "score": 76.0,
       "side": "SHORT",
-      "status": "open",
+      "status": "stopped",
       "stop": 0.04549734514148244,
       "stop_dist": 0.0010473451414824359,
       "symbol": "CASHCATUSDT",
       "target": 0.0413079645755527
+    },
+    {
+      "bars": 0,
+      "created": 1796799599999,
+      "engine": "breakout",
+      "entry": 0.1122,
+      "score": 92.2,
+      "side": "SHORT",
+      "status": "waiting",
+      "stop": 0.11402921482336592,
+      "stop_dist": 0.0018292148233659267,
+      "symbol": "KAITOUSDT",
+      "target": 0.10671235552990221
     }
   ]
 }
