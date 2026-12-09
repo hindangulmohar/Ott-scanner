@@ -9,6 +9,9 @@ So the edge lives in the limit order. This file ARMS the level as soon as the
 jump is done, before the pullback, so the limit can sit and wait. In the test
 only 21% of jumps came back to the level, with a median wait of 4 hours.
 
+The arm must be FRESH: only a jump that closed in the last NEW_BARS bars counts,
+and never one whose target is already behind the price.
+
 This is a trade idea (limit, stop, target), separate from the main scanner.
 It sends at most a few notes a day and never touches the main signals.
 
@@ -38,6 +41,7 @@ MIN_RISK_PCT = 0.5   # skip stops too tight to survive fees
 MAX_RISK_PCT = 5.0   # skip stops so wide the setup is messy
 MAX_DIST_PCT = 10.0  # skip levels too far below price to fill in 12h
 COOLDOWN_MS = 12 * 3600 * 1000
+NEW_BARS = 2         # only a jump that just finished may be armed
 
 
 def load_state(path: str) -> dict:
@@ -74,8 +78,8 @@ def check(sym: str, cfg: dict, now: int):
         return None
 
     best = None
-    # newest jumps first
-    for i in range(len(bars) - 2, IMP_BARS + 1, -1):
+    # only the last few bars: a jump from hours ago is stale news
+    for i in range(len(bars) - 1, max(len(bars) - 1 - NEW_BARS, IMP_BARS), -1):
         a = atrs[i]
         if not a:
             continue
@@ -114,6 +118,9 @@ def check(sym: str, cfg: dict, now: int):
         risk = level - stop
         if risk <= 0:
             continue
+        target = level + RR * risk
+        if last["close"] >= target:                   # the move is already spent
+            continue
         risk_pct = risk / level * 100.0
         if not (MIN_RISK_PCT <= risk_pct <= MAX_RISK_PCT):
             continue
@@ -121,7 +128,7 @@ def check(sym: str, cfg: dict, now: int):
             "symbol": sym,
             "entry": level,
             "stop": stop,
-            "target": level + RR * risk,
+            "target": target,
             "risk_pct": risk_pct,
             "move_pct": span / base_low * 100.0,
             "cancel_above": hi,
