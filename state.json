@@ -166,11 +166,21 @@
       "score": 75.3,
       "side": "SHORT",
       "symbol": "ETCUSDT"
+    },
+    {
+      "closed": 1796853651547,
+      "engine": "breakout",
+      "r": -1.0,
+      "result": "stopped",
+      "score": 74.9,
+      "side": "SHORT",
+      "symbol": "LTCUSDT"
     }
   ],
   "__meta__": {
     "last_heartbeat": 1796842027946
   },
+  "__quiet_notified__": 1796927580000,
   "__setups__": [
     {
       "bars": 10,
@@ -229,7 +239,7 @@
       "target": 0.04599675254346051
     },
     {
-      "bars": 3,
+      "bars": 4,
       "created": 1796844599999,
       "engine": "momentum",
       "entry": 0.5857,
@@ -243,14 +253,14 @@
       "target": 0.5396524983705301
     },
     {
-      "bars": 3,
+      "bars": 4,
       "created": 1796844599999,
       "engine": "breakout",
       "entry": 35.32,
       "filled_at": 1796846399999,
       "score": 74.9,
       "side": "SHORT",
-      "status": "open",
+      "status": "stopped",
       "stop": 35.827567654311856,
       "stop_dist": 0.507567654311858,
       "symbol": "LTCUSDT",
