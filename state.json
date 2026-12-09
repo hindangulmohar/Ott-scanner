@@ -4,6 +4,11 @@
     "score": 70.2,
     "side": "SHORT"
   },
+  "CASHCATUSDT": {
+    "bar_close_time": 1796779799999,
+    "score": 76.0,
+    "side": "SHORT"
+  },
   "EULUSDT": {
     "bar_close_time": 1796605199999,
     "score": 86.4,
@@ -46,5 +51,20 @@
   },
   "__meta__": {
     "last_heartbeat": 1796756068081
-  }
+  },
+  "__setups__": [
+    {
+      "bars": 0,
+      "created": 1796779799999,
+      "engine": "breakout",
+      "entry": 0.04445,
+      "score": 76.0,
+      "side": "SHORT",
+      "status": "waiting",
+      "stop": 0.04549734514148244,
+      "stop_dist": 0.0010473451414824359,
+      "symbol": "CASHCATUSDT",
+      "target": 0.0413079645755527
+    }
+  ]
 }
