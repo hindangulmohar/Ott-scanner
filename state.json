@@ -84,13 +84,14 @@
       "target": 0.0413079645755527
     },
     {
-      "bars": 0,
+      "bars": 1,
       "created": 1796799599999,
       "engine": "breakout",
       "entry": 0.1122,
+      "filled_at": 1796801399999,
       "score": 92.2,
       "side": "SHORT",
-      "status": "waiting",
+      "status": "open",
       "stop": 0.11402921482336592,
       "stop_dist": 0.0018292148233659267,
       "symbol": "KAITOUSDT",
