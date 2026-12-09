@@ -14,6 +14,21 @@
     "score": 76.0,
     "side": "SHORT"
   },
+  "DASHUSDT": {
+    "bar_close_time": 1796844599999,
+    "score": 80.1,
+    "side": "SHORT"
+  },
+  "DOGEUSDT": {
+    "bar_close_time": 1796844599999,
+    "score": 85.8,
+    "side": "SHORT"
+  },
+  "ETCUSDT": {
+    "bar_close_time": 1796844599999,
+    "score": 75.3,
+    "side": "SHORT"
+  },
   "EULUSDT": {
     "bar_close_time": 1796605199999,
     "score": 86.4,
@@ -24,6 +39,11 @@
     "score": 90.8,
     "side": "SHORT"
   },
+  "INJUSDT": {
+    "bar_close_time": 1796844599999,
+    "score": 76.0,
+    "side": "SHORT"
+  },
   "KAITOUSDT": {
     "bar_close_time": 1796799599999,
     "score": 92.2,
@@ -32,6 +52,11 @@
   "KORUBUSDT": {
     "bar_close_time": 1796605199999,
     "score": 100.0,
+    "side": "SHORT"
+  },
+  "LTCUSDT": {
+    "bar_close_time": 1796844599999,
+    "score": 74.9,
     "side": "SHORT"
   },
   "MARSCOINUSDT": {
@@ -49,9 +74,19 @@
     "score": 77.1,
     "side": "SHORT"
   },
+  "SHIBUSDT": {
+    "bar_close_time": 1796844599999,
+    "score": 93.5,
+    "side": "SHORT"
+  },
   "SPCXBUSDT": {
     "bar_close_time": 1796637599999,
     "score": 72.4,
+    "side": "SHORT"
+  },
+  "SUIUSDT": {
+    "bar_close_time": 1796844599999,
+    "score": 69.8,
     "side": "SHORT"
   },
   "XECUSDT": {
@@ -133,6 +168,97 @@
       "stop_dist": 0.0014364751666374716,
       "symbol": "ARBUSDT",
       "target": 0.0955805745000876
+    },
+    {
+      "bars": 0,
+      "created": 1796844599999,
+      "engine": "breakout",
+      "entry": 0.04829,
+      "score": 85.8,
+      "side": "SHORT",
+      "status": "waiting",
+      "stop": 0.049054415818846495,
+      "stop_dist": 0.000764415818846497,
+      "symbol": "DOGEUSDT",
+      "target": 0.04599675254346051
+    },
+    {
+      "bars": 0,
+      "created": 1796844599999,
+      "engine": "momentum",
+      "entry": 0.5857,
+      "score": 69.8,
+      "side": "SHORT",
+      "status": "waiting",
+      "stop": 0.6010491672098233,
+      "stop_dist": 0.015349167209823319,
+      "symbol": "SUIUSDT",
+      "target": 0.5396524983705301
+    },
+    {
+      "bars": 0,
+      "created": 1796844599999,
+      "engine": "breakout",
+      "entry": 35.32,
+      "score": 74.9,
+      "side": "SHORT",
+      "status": "waiting",
+      "stop": 35.827567654311856,
+      "stop_dist": 0.507567654311858,
+      "symbol": "LTCUSDT",
+      "target": 33.797297037064425
+    },
+    {
+      "bars": 0,
+      "created": 1796844599999,
+      "engine": "breakout",
+      "entry": 5.072,
+      "score": 76.0,
+      "side": "SHORT",
+      "status": "waiting",
+      "stop": 5.170465096325562,
+      "stop_dist": 0.09846509632556148,
+      "symbol": "INJUSDT",
+      "target": 4.776604711023316
+    },
+    {
+      "bars": 0,
+      "created": 1796844599999,
+      "engine": "breakout",
+      "entry": 3.282e-06,
+      "score": 93.5,
+      "side": "SHORT",
+      "status": "waiting",
+      "stop": 3.3226297459839422e-06,
+      "stop_dist": 4.0629745983942153e-08,
+      "symbol": "SHIBUSDT",
+      "target": 3.1601107620481736e-06
+    },
+    {
+      "bars": 0,
+      "created": 1796844599999,
+      "engine": "momentum",
+      "entry": 4.602,
+      "score": 75.3,
+      "side": "SHORT",
+      "status": "waiting",
+      "stop": 4.716278234613311,
+      "stop_dist": 0.11427823461331085,
+      "symbol": "ETCUSDT",
+      "target": 4.2591652961600674
+    },
+    {
+      "bars": 0,
+      "created": 1796844599999,
+      "engine": "breakout",
+      "entry": 28.64,
+      "score": 80.1,
+      "side": "SHORT",
+      "status": "waiting",
+      "stop": 29.06067946928883,
+      "stop_dist": 0.4206794692888298,
+      "symbol": "DASHUSDT",
+      "target": 27.37796159213351
     }
   ]
 }
