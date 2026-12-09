@@ -77,6 +77,15 @@
       "score": 92.2,
       "side": "SHORT",
       "symbol": "KAITOUSDT"
+    },
+    {
+      "closed": 1796821334836,
+      "engine": "breakout",
+      "r": -1.0,
+      "result": "stopped",
+      "score": 73.4,
+      "side": "SHORT",
+      "symbol": "ARBUSDT"
     }
   ],
   "__meta__": {
@@ -112,14 +121,14 @@
       "target": 0.10671235552990221
     },
     {
-      "bars": 0,
+      "bars": 1,
       "created": 1796817599999,
       "engine": "breakout",
       "entry": 0.09989,
       "filled_at": 1796819399999,
       "score": 73.4,
       "side": "SHORT",
-      "status": "open",
+      "status": "stopped",
       "stop": 0.10132647516663748,
       "stop_dist": 0.0014364751666374716,
       "symbol": "ARBUSDT",
