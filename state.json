@@ -54,13 +54,14 @@
   },
   "__setups__": [
     {
-      "bars": 0,
+      "bars": 1,
       "created": 1796779799999,
       "engine": "breakout",
       "entry": 0.04445,
+      "filled_at": 1796781599999,
       "score": 76.0,
       "side": "SHORT",
-      "status": "waiting",
+      "status": "open",
       "stop": 0.04549734514148244,
       "stop_dist": 0.0010473451414824359,
       "symbol": "CASHCATUSDT",
