@@ -80,7 +80,7 @@
     }
   ],
   "__meta__": {
-    "last_heartbeat": 1796799070365
+    "last_heartbeat": 1796819534417
   },
   "__setups__": [
     {
@@ -112,13 +112,14 @@
       "target": 0.10671235552990221
     },
     {
-      "bars": 0,
+      "bars": 1,
       "created": 1796817599999,
       "engine": "breakout",
       "entry": 0.09989,
+      "filled_at": 1796819399999,
       "score": 73.4,
       "side": "SHORT",
-      "status": "waiting",
+      "status": "open",
       "stop": 0.10132647516663748,
       "stop_dist": 0.0014364751666374716,
       "symbol": "ARBUSDT",
