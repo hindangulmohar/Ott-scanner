@@ -50,11 +50,11 @@
     "side": "SHORT"
   },
   "__meta__": {
-    "last_heartbeat": 1796756068081
+    "last_heartbeat": 1796798180351
   },
   "__setups__": [
     {
-      "bars": 8,
+      "bars": 9,
       "created": 1796779799999,
       "engine": "breakout",
       "entry": 0.04445,
