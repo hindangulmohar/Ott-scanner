@@ -139,6 +139,33 @@
       "score": 80.1,
       "side": "SHORT",
       "symbol": "DASHUSDT"
+    },
+    {
+      "closed": 1796851928405,
+      "engine": "breakout",
+      "r": -1.0,
+      "result": "stopped",
+      "score": 76.0,
+      "side": "SHORT",
+      "symbol": "INJUSDT"
+    },
+    {
+      "closed": 1796851929640,
+      "engine": "breakout",
+      "r": -1.0,
+      "result": "stopped",
+      "score": 93.5,
+      "side": "SHORT",
+      "symbol": "SHIBUSDT"
+    },
+    {
+      "closed": 1796851930823,
+      "engine": "momentum",
+      "r": -1.0,
+      "result": "stopped",
+      "score": 75.3,
+      "side": "SHORT",
+      "symbol": "ETCUSDT"
     }
   ],
   "__meta__": {
@@ -202,7 +229,7 @@
       "target": 0.04599675254346051
     },
     {
-      "bars": 2,
+      "bars": 3,
       "created": 1796844599999,
       "engine": "momentum",
       "entry": 0.5857,
@@ -216,7 +243,7 @@
       "target": 0.5396524983705301
     },
     {
-      "bars": 2,
+      "bars": 3,
       "created": 1796844599999,
       "engine": "breakout",
       "entry": 35.32,
@@ -230,42 +257,42 @@
       "target": 33.797297037064425
     },
     {
-      "bars": 2,
+      "bars": 3,
       "created": 1796844599999,
       "engine": "breakout",
       "entry": 5.072,
       "filled_at": 1796846399999,
       "score": 76.0,
       "side": "SHORT",
-      "status": "open",
+      "status": "stopped",
       "stop": 5.170465096325562,
       "stop_dist": 0.09846509632556148,
       "symbol": "INJUSDT",
       "target": 4.776604711023316
     },
     {
-      "bars": 2,
+      "bars": 3,
       "created": 1796844599999,
       "engine": "breakout",
       "entry": 3.282e-06,
       "filled_at": 1796846399999,
       "score": 93.5,
       "side": "SHORT",
-      "status": "open",
+      "status": "stopped",
       "stop": 3.3226297459839422e-06,
       "stop_dist": 4.0629745983942153e-08,
       "symbol": "SHIBUSDT",
       "target": 3.1601107620481736e-06
     },
     {
-      "bars": 2,
+      "bars": 3,
       "created": 1796844599999,
       "engine": "momentum",
       "entry": 4.602,
       "filled_at": 1796846399999,
       "score": 75.3,
       "side": "SHORT",
-      "status": "open",
+      "status": "stopped",
       "stop": 4.716278234613311,
       "stop_dist": 0.11427823461331085,
       "symbol": "ETCUSDT",
