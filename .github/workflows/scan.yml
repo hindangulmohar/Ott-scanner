@@ -31,6 +31,7 @@ on:
           - ema-cross
           - digest
           - movers
+          - fib
 
 permissions:
   contents: write
@@ -69,6 +70,7 @@ jobs:
             ema-cross)     python ott_scanner.py --ema-cross --cross-bars 2 ;;
             digest)        python ott_scanner.py --digest ;;
             movers)        python mover_alert.py ;;
+            fib)           python fib_dip.py ;;
             *)             python ott_scanner.py ;;
           esac
 
@@ -78,6 +80,13 @@ jobs:
           TG_TOKEN: ${{ secrets.TG_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
         run: python mover_alert.py || echo "mover check failed - scans unaffected"
+
+      - name: Fib dip (0.886 pullback, 4h uptrend only)
+        if: github.event_name != 'schedule' || github.event.schedule != '30 3 * * *'
+        env:
+          TG_TOKEN: ${{ secrets.TG_TOKEN }}
+          TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+        run: python fib_dip.py || echo "fib dip check failed - scans unaffected"
 
       - name: Daily movers digest
         if: github.event_name == 'schedule' && github.event.schedule == '30 3 * * *'
@@ -91,11 +100,11 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GH_TOKEN }}
         run: |
-          if [ ! -f state.json ] && [ ! -f movers_state.json ]; then
+          if [ ! -f state.json ] && [ ! -f movers_state.json ] && [ ! -f fib_state.json ]; then
             echo "no state files yet"
             exit 0
           fi
-          git add state.json movers_state.json 2>/dev/null || true
+          git add state.json movers_state.json fib_state.json 2>/dev/null || true
           if git diff --cached --quiet; then
             echo "state unchanged"
             exit 0
