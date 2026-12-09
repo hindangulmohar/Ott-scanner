@@ -36,6 +36,7 @@ MIN_MOVE_PCT = 4.0   # the jump must be at least this big
 MIN_RANGE_ATR = 2.0  # and at least this many ATRs tall
 MIN_RISK_PCT = 0.5   # skip stops too tight to survive fees
 MAX_RISK_PCT = 5.0   # skip stops so wide the setup is messy
+MAX_DIST_PCT = 10.0  # skip levels too far below price to fill in 12h
 COOLDOWN_MS = 12 * 3600 * 1000
 
 
@@ -106,6 +107,8 @@ def check(sym: str, cfg: dict, now: int):
         if state_after != "waiting":
             continue
         if last["close"] <= level * 1.001:            # already at the level, no room
+            continue
+        if (last["close"] - level) / level * 100.0 > MAX_DIST_PCT:   # too far to fill
             continue
         stop = base_low - 0.1 * a
         risk = level - stop
