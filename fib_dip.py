@@ -2,12 +2,14 @@
 """Fib dip: buy the 0.886 pullback of a big jump, only when the 4h trend is up.
 
 Measured on 45 days of 30m OKX perps (24 pairs, 1:2.5 R:R):
-  fib 0.886 + 4h uptrend : 157 trades, 46% win, +0.61R per trade
-  same idea, no trend    : +0.22R per trade
-  current engine signals : +0.18R per trade
-So the trend check is what makes it work - it is always required here.
+  fib 0.886 + 4h uptrend, filled AT the level : 153 trades, 45% win, +0.37R net
+  same setup, entering 30m after the alert   : 121 trades, +0.20R net
+  same setup, entering 60m after the alert   : 110 trades, -0.20R net
+So the edge lives in the limit order. This file ARMS the level as soon as the
+jump is done, before the pullback, so the limit can sit and wait. In the test
+only 21% of jumps came back to the level, with a median wait of 4 hours.
 
-This is a trade idea (entry, stop, target), separate from the main scanner.
+This is a trade idea (limit, stop, target), separate from the main scanner.
 It sends at most a few notes a day and never touches the main signals.
 
 Usage:
@@ -18,7 +20,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -72,9 +73,8 @@ def check(sym: str, cfg: dict, now: int):
         return None
 
     best = None
-    for i in range(len(bars) - MAX_WAIT - 1, len(bars) - 1):
-        if i < IMP_BARS + 1:
-            continue
+    # newest jumps first
+    for i in range(len(bars) - 2, IMP_BARS + 1, -1):
         a = atrs[i]
         if not a:
             continue
@@ -90,11 +90,22 @@ def check(sym: str, cfg: dict, now: int):
         if bars[i]["close"] < hi - 0.25 * span:      # the jump must end near its high
             continue
         level = base_low + (1.0 - DEPTH) * span
-        if not (last["low"] <= level):               # this bar has to tag the level
+        # what happened after the jump decides if the level is still worth arming
+        state_after = "waiting"
+        for j in range(i + 1, len(bars)):
+            b = bars[j]
+            if b["low"] <= level:
+                state_after = "filled"                # pullback already came: too late
+                break
+            if b["close"] > hi:
+                state_after = "ran"                   # price ran away: level is dead
+                break
+            if b["close"] < base_low:
+                state_after = "broken"                # structure gone
+                break
+        if state_after != "waiting":
             continue
-        if last["close"] < base_low:                 # structure already broken
-            continue
-        if last["close"] > level * 1.01:             # closed too far above: entry stale
+        if last["close"] <= level * 1.001:            # already at the level, no room
             continue
         stop = base_low - 0.1 * a
         risk = level - stop
@@ -103,37 +114,39 @@ def check(sym: str, cfg: dict, now: int):
         risk_pct = risk / level * 100.0
         if not (MIN_RISK_PCT <= risk_pct <= MAX_RISK_PCT):
             continue
-        cand = {
+        best = {
             "symbol": sym,
             "entry": level,
             "stop": stop,
             "target": level + RR * risk,
             "risk_pct": risk_pct,
             "move_pct": span / base_low * 100.0,
-            "bar_close_time": last["close_time"],
+            "cancel_above": hi,
+            "distance_pct": (last["close"] - level) / level * 100.0,
+            "bar_close_time": bars[i]["close_time"],
             "last": last["close"],
         }
-        if best is None or cand["bar_close_time"] >= best["bar_close_time"]:
-            best = cand
+        break
     return best
 
 
 def text_for(rows) -> str:
-    head = "FIB DIP - 0.886 pullback, 4h trend up"
-    lines = [head, ""]
+    lines = ["FIB DIP - 0.886 limit, 4h trend up", ""]
     for r in rows:
         lines.append(r["symbol"])
-        lines.append("  entry  %.8g" % r["entry"])
-        lines.append("  stop   %.8g   (-%.1f%%)" % (r["stop"], r["risk_pct"]))
-        lines.append("  target %.8g   (1:%.1f)" % (r["target"], RR))
-        lines.append("  a +%.1f%% jump, price is back at the 0.886 level" % r["move_pct"])
+        lines.append("  buy limit  %.8g   (-%.1f%% from now)" % (r["entry"], r["distance_pct"]))
+        lines.append("  stop       %.8g   (risk %.1f%%)" % (r["stop"], r["risk_pct"]))
+        lines.append("  target     %.8g   (1:%.1f)" % (r["target"], RR))
+        lines.append("  a +%.1f%% jump, price is still above the level" % r["move_pct"])
+        lines.append("  valid 12 hours. cancel it if a 30m closes above %.8g" % r["cancel_above"])
         lines.append("  last price %.8g" % r["last"])
-    lines += ["", "check the chart before you take it"]
+        lines.append("")
+    lines.append("put the limit in and let it wait - do not chase")
     return "\n".join(lines)
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description="Fib 0.886 pullback alert")
+    ap = argparse.ArgumentParser(description="Fib 0.886 pullback limit alert")
     ap.add_argument("--config", default="config.json")
     ap.add_argument("--max-per-run", type=int, default=3)
     ap.add_argument("--state", default=FIB_STATE)
@@ -159,7 +172,7 @@ def main() -> None:
     fresh = fresh[:args.max_per_run]
 
     if not fresh:
-        print("fib dip: nothing new", flush=True)
+        print("fib dip: no level waiting", flush=True)
     else:
         text = text_for(fresh)
         print(text, flush=True)
