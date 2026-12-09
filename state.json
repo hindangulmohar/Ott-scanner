@@ -80,7 +80,7 @@
     }
   ],
   "__meta__": {
-    "last_heartbeat": 1796819534417
+    "last_heartbeat": 1796820091418
   },
   "__setups__": [
     {
@@ -112,7 +112,7 @@
       "target": 0.10671235552990221
     },
     {
-      "bars": 1,
+      "bars": 0,
       "created": 1796817599999,
       "engine": "breakout",
       "entry": 0.09989,
