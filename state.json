@@ -202,7 +202,7 @@
       "target": 0.04599675254346051
     },
     {
-      "bars": 1,
+      "bars": 2,
       "created": 1796844599999,
       "engine": "momentum",
       "entry": 0.5857,
@@ -216,7 +216,7 @@
       "target": 0.5396524983705301
     },
     {
-      "bars": 1,
+      "bars": 2,
       "created": 1796844599999,
       "engine": "breakout",
       "entry": 35.32,
@@ -230,7 +230,7 @@
       "target": 33.797297037064425
     },
     {
-      "bars": 1,
+      "bars": 2,
       "created": 1796844599999,
       "engine": "breakout",
       "entry": 5.072,
@@ -244,7 +244,7 @@
       "target": 4.776604711023316
     },
     {
-      "bars": 1,
+      "bars": 2,
       "created": 1796844599999,
       "engine": "breakout",
       "entry": 3.282e-06,
@@ -258,7 +258,7 @@
       "target": 3.1601107620481736e-06
     },
     {
-      "bars": 1,
+      "bars": 2,
       "created": 1796844599999,
       "engine": "momentum",
       "entry": 4.602,
