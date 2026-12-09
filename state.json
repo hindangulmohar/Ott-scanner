@@ -54,7 +54,7 @@
   },
   "__setups__": [
     {
-      "bars": 1,
+      "bars": 4,
       "created": 1796779799999,
       "engine": "breakout",
       "entry": 0.04445,
