@@ -175,6 +175,15 @@
       "score": 74.9,
       "side": "SHORT",
       "symbol": "LTCUSDT"
+    },
+    {
+      "closed": 1796860932487,
+      "engine": "momentum",
+      "r": -1.0,
+      "result": "stopped",
+      "score": 69.8,
+      "side": "SHORT",
+      "symbol": "SUIUSDT"
     }
   ],
   "__meta__": {
@@ -239,14 +248,14 @@
       "target": 0.04599675254346051
     },
     {
-      "bars": 7,
+      "bars": 8,
       "created": 1796844599999,
       "engine": "momentum",
       "entry": 0.5857,
       "filled_at": 1796846399999,
       "score": 69.8,
       "side": "SHORT",
-      "status": "open",
+      "status": "stopped",
       "stop": 0.6010491672098233,
       "stop_dist": 0.015349167209823319,
       "symbol": "SUIUSDT",
