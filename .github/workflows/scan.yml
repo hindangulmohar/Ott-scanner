@@ -64,18 +64,17 @@ jobs:
         run: |
           echo "event: ${{ github.event_name }} | mode: ${MODE:-<none>}"
           pip_mode="${MODE:-scan}"
-          python -m pip install --quiet --disable-pip-version-check matplotlib \
-            || echo "matplotlib missing - alerts go out as text only"
+          # alerts are text only (send_charts false), so matplotlib is not needed
           case "$pip_mode" in
             test-telegram) python ott_scanner.py --test-telegram ;;
-            dry-run)       python ott_scanner.py --dry-run ;;
+            dry-run)       python run_scan.py --dry-run ;;
             ema-cross)     python ott_scanner.py --ema-cross --cross-bars 2 ;;
             digest)        python ott_scanner.py --digest ;;
             movers)        python mover_alert.py ;;
             fib)           python fib_dip.py ;;
             note)          python movers_note.py --force ;;
             ott-note)      python ott_note.py ;;
-            *)             python ott_scanner.py ;;
+            *)             python run_scan.py ;;
           esac
 
       - name: Big movers (informational, no stop or target)
