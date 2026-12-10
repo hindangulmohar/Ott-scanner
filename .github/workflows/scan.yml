@@ -45,7 +45,7 @@ concurrency:
 jobs:
   run:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v5
         with:
@@ -92,12 +92,9 @@ jobs:
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
         run: python fib_dip.py || echo "fib dip check failed - scans unaffected"
 
-      - name: OTT heads-up (green flip only, no entry or stop)
-        if: github.event_name != 'schedule' || github.event.schedule != '30 3 * * *'
-        env:
-          TG_TOKEN: ${{ secrets.TG_TOKEN }}
-          TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
-        run: python ott_note.py || echo "ott heads-up failed - scans unaffected"
+      # OTT heads-up step removed on 2026-12-10: 778 green flips over 30 days
+      # moved -0.01% on average over the next 2 hours, only 44% of them were up.
+      # Noise, not information. ott_note.py stays for manual runs (mode ott-note).
 
       - name: Morning movers note (08:30 IST only, information)
         if: github.event_name != 'schedule' || github.event.schedule != '30 3 * * *'
