@@ -39,6 +39,11 @@
     "score": 90.8,
     "side": "SHORT"
   },
+  "INITUSDT": {
+    "bar_close_time": 1797015599999,
+    "score": 75.0,
+    "side": "LONG"
+  },
   "INJUSDT": {
     "bar_close_time": 1796844599999,
     "score": 76.0,
@@ -330,6 +335,19 @@
       "stop_dist": 0.4206794692888298,
       "symbol": "DASHUSDT",
       "target": 27.37796159213351
+    },
+    {
+      "bars": 0,
+      "created": 1797015599999,
+      "engine": "breakout",
+      "entry": 0.14361,
+      "score": 75.0,
+      "side": "LONG",
+      "status": "waiting",
+      "stop": 0.13927823843745535,
+      "stop_dist": 0.004331761562544631,
+      "symbol": "INITUSDT",
+      "target": 0.15660528468763388
     }
   ]
 }
