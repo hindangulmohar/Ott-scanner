@@ -30,10 +30,11 @@ UA = {"User-Agent": "Mozilla/5.0"}
 # symbol: (level, direction)
 LEVELS = {
     "PONS": (0.15, "up"),
+    "ETH": (1435, "up"),
 }
 
 
-def okx_price(base: str):
+def okx_price(base: str) -> float | None:
     url = "https://www.okx.com/api/v5/market/ticker?instId=%s-USDT-SWAP" % base
     try:
         req = urllib.request.Request(url, headers=UA)
@@ -47,7 +48,7 @@ def okx_price(base: str):
     return None
 
 
-def binance_price(base: str):
+def binance_price(base: str) -> float | None:
     url = "https://data-api.binance.vision/api/v3/ticker/price?symbol=%sUSDT" % base
     try:
         req = urllib.request.Request(url, headers=UA)
@@ -58,7 +59,7 @@ def binance_price(base: str):
         return None
 
 
-def price_of(base: str):
+def price_of(base: str) -> float | None:
     return okx_price(base) or binance_price(base)
 
 
