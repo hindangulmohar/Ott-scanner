@@ -337,13 +337,14 @@
       "target": 27.37796159213351
     },
     {
-      "bars": 0,
+      "bars": 1,
       "created": 1797015599999,
       "engine": "breakout",
       "entry": 0.14361,
+      "filled_at": 1797017399999,
       "score": 75.0,
       "side": "LONG",
-      "status": "waiting",
+      "status": "open",
       "stop": 0.13927823843745535,
       "stop_dist": 0.004331761562544631,
       "symbol": "INITUSDT",
