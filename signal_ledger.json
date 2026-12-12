@@ -191,12 +191,13 @@
  "fib|INITUSDT|LONG|0.13525226": {
   "arm_low": 0.13376,
   "cancel_above": 0.14685,
+  "closed_ms": 1797064199999,
   "created_ms": 1797024599999,
   "engine": "fib",
   "entry": 0.13525225999999999,
   "first_seen": 1797044348273,
   "side": "LONG",
-  "status": "waiting",
+  "status": "dead",
   "stop": 0.13344517042910514,
   "symbol": "INITUSDT",
   "target": 0.1397699839272371
