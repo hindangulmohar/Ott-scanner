@@ -14,6 +14,7 @@ depth 0.882 -> 147 levels, 77 filled, +47R (+0.61R each). 0.882 is now in use.
 
 This is a trade idea (limit, stop, target), separate from the main scanner.
 It sends at most a few notes a day and never touches the main signals.
+Alerts go out as the clean Entry / Target / SL card in tg_card.py.
 
 Usage:
   python fib_dip.py              # check and send
@@ -28,8 +29,10 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import ott_scanner as O
+import tg_card
 
 FIB_STATE = "fib_state.json"
+NL = chr(10)
 
 DEPTH = 0.882        # retrace depth (was 0.886: 0.882 fills more and pays more)
 RR = 2.5             # reward to risk
@@ -141,18 +144,13 @@ def check(sym: str, cfg: dict, now: int):
 
 
 def text_for(rows) -> str:
-    lines = ["FIB DIP - 0.882 limit, 4h trend up", ""]
+    cards = []
     for r in rows:
-        lines.append(r["symbol"])
-        lines.append("  buy limit  %.8g   (-%.1f%% from now)" % (r["entry"], r["distance_pct"]))
-        lines.append("  stop       %.8g   (risk %.1f%%)" % (r["stop"], r["risk_pct"]))
-        lines.append("  target     %.8g   (1:%.1f)" % (r["target"], RR))
-        lines.append("  a +%.1f%% jump, price is still above the level" % r["move_pct"])
-        lines.append("  valid 12 hours. cancel it if a 30m closes above %.8g" % r["cancel_above"])
-        lines.append("  last price %.8g" % r["last"])
-        lines.append("")
-    lines.append("put the limit in and let it wait - do not chase")
-    return "\n".join(lines)
+        note = "fib %.3f limit · valid 12h · cancel if 30m closes above %s" % (
+            DEPTH, tg_card.num(r["cancel_above"]))
+        cards.append(tg_card.card(r["symbol"].replace("USDT", ""), "LONG",
+                                  r["entry"], [r["target"]], r["stop"], [note]))
+    return (NL + NL).join(cards)
 
 
 def main() -> None:
