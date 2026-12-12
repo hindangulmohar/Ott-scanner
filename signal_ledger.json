@@ -117,13 +117,15 @@
   "target": 3.1601107620481736e-06
  },
  "ema_cross|WLFIUSDT|SHORT|0.006525": {
+  "closed_ms": 1797046199999,
   "created_ms": 1797040799999,
   "engine": "ema_cross",
   "entry": 0.006525,
   "filled_ms": 1797042599999,
   "first_seen": 1797044348273,
+  "r": -1.0,
   "side": "SHORT",
-  "status": "waiting",
+  "status": "loss",
   "stop": 0.006656613576517308,
   "symbol": "WLFIUSDT",
   "target": 0.006130159270448077
