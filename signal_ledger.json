@@ -163,12 +163,13 @@
  "fib|CAPUSDT|LONG|0.11842318": {
   "arm_low": 0.11479,
   "cancel_above": 0.14666,
+  "closed_ms": 1797060599999,
   "created_ms": 1797015599999,
   "engine": "fib",
   "entry": 0.11842318,
   "first_seen": 1797044348273,
   "side": "LONG",
-  "status": "waiting",
+  "status": "expired",
   "stop": 0.1142001861930372,
   "symbol": "CAPUSDT",
   "target": 0.128980664517407
