@@ -1,13 +1,20 @@
 #!/usr/bin/env python3
-"""Run the scanner with a green / red light on every alert.
+"""Run the scanner, and put every alert in the clean card layout.
 
-The scanner file itself is left alone. This wrapper changes only the text that
-goes to Telegram:
+The scanner file itself is left alone. This wrapper changes only the text
+that goes to Telegram, through tg_card.py:
 
-  * the first line starts with a green circle for LONG and a red circle for SHORT
-  * a divider line separates the levels from the reason summary
+  🟢 BTC LONG
 
-Nothing else about the alert changes, and no chart is drawn.
+  👉 Entry : 91240.5
+
+  🎯 Target : 94121.1 - 95561.4
+
+  ❌ SL : 89800.2
+  30m · score 93 · take half at first target
+
+The first target is the 2R partial, the second is the full 3R target.
+If the card fails for any reason, the old text is sent instead.
 
 Usage: python run_scan.py [--dry-run] [--digest] ...
 """
@@ -16,39 +23,40 @@ from __future__ import annotations
 import sys
 
 import ott_scanner as O
-
-GREEN = "\U0001F7E2"      # green circle
-RED = "\U0001F534"        # red circle
-DIVIDER = "\u2500" * 24   # thin divider
+import tg_card
 
 
-def style(text: str, side: str) -> str:
-    """Add the light and the divider to one formatted alert."""
-    lines = text.split("\n")
-    if not lines:
-        return text
-    head = GREEN if side == "LONG" else RED
-    if lines[0].startswith(("LONG", "SHORT")):
-        lines[0] = "%s %s" % (head, lines[0])
-    out = []
-    for line in lines:
-        if line.startswith("size:") and out:
-            j = len(out) - 1
-            while j >= 0 and not out[j].strip():
-                j -= 1
-            if j >= 0 and out[j] != DIVIDER:
-                out.insert(j, DIVIDER)
-        out.append(line)
-    return "\n".join(out).rstrip()
+def card_for(s, cfg, leverage=None):
+    partial_r = float(cfg.get("partial_at_r", 2.0))
+    risk = abs(s["entry"] - s["stop"])
+    if s["side"] == "LONG":
+        partial = s["entry"] + risk * partial_r
+    else:
+        partial = s["entry"] - risk * partial_r
+    targets = [partial, s.get("target")]
+    score = s.get("score")
+    engine = s.get("engine", "breakout")
+    bits = ["30m"]
+    if score is not None:
+        bits.append("score %.0f" % score)
+    if engine == "momentum":
+        bits.append("volume spike")
+    note = " · ".join(bits) + " · take half at first target"
+    return tg_card.card(s["symbol"].replace("USDT", ""), s["side"],
+                        s["entry"], targets, s["stop"], [note])
 
 
 def main() -> None:
     original = O.format_signal
 
     def wrapped(s, cfg, leverage=None):
-        return style(original(s, cfg, leverage), s.get("side", "SHORT"))
+        try:
+            return card_for(s, cfg, leverage)
+        except Exception:
+            return original(s, cfg, leverage)
 
     O.format_signal = wrapped
+    sys.argv = [sys.argv[0]] + sys.argv[1:]
     O.main()
 
 
