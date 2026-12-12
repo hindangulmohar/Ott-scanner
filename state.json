@@ -365,7 +365,7 @@
       "target": 0.15660528468763388
     },
     {
-      "bars": 1,
+      "bars": 0,
       "created": 1797040799999,
       "engine": "ema_cross",
       "entry": 0.006525,
