@@ -365,13 +365,14 @@
       "target": 0.15660528468763388
     },
     {
-      "bars": 0,
+      "bars": 1,
       "created": 1797040799999,
       "engine": "ema_cross",
       "entry": 0.006525,
+      "filled_at": 1797042599999,
       "score": 70.8,
       "side": "SHORT",
-      "status": "waiting",
+      "status": "open",
       "stop": 0.006656613576517308,
       "stop_dist": 0.00013161357651730784,
       "symbol": "WLFIUSDT",
