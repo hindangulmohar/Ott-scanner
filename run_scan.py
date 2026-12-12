@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Run the scanner, and put every alert in the clean card layout.
 
-The scanner file itself is left alone. This wrapper changes only the text
-that goes to Telegram, through tg_card.py:
+The scanner file itself is left alone. This wrapper does two things:
+
+  1. blocks every SHORT when config has "allow_shorts": false
+  2. sends the text in the clean card layout from tg_card.py
 
   🟢 BTC LONG
 
@@ -13,8 +15,9 @@ that goes to Telegram, through tg_card.py:
   ❌ SL : 89800.2
   30m · score 93 · take half at first target
 
-The first target is the 2R partial, the second is the full 3R target.
-If the card fails for any reason, the old text is sent instead.
+The short block goes through state.allows(), which is the gate the scan loop
+uses before it records or sends anything. A blocked short never becomes an
+alert and never enters state.json.
 
 Usage: python run_scan.py [--dry-run] [--digest] ...
 """
@@ -24,6 +27,18 @@ import sys
 
 import ott_scanner as O
 import tg_card
+
+
+def long_only() -> None:
+    """Block every SHORT when config says allow_shorts is false."""
+    original = O.State.allows
+
+    def allows(self, symbol, side, bar_close_time, bar_ms, cfg):
+        if side == "SHORT" and not cfg.get("allow_shorts", True):
+            return False
+        return original(self, symbol, side, bar_close_time, bar_ms, cfg)
+
+    O.State.allows = allows
 
 
 def card_for(s, cfg, leverage=None):
@@ -47,6 +62,7 @@ def card_for(s, cfg, leverage=None):
 
 
 def main() -> None:
+    long_only()
     original = O.format_signal
 
     def wrapped(s, cfg, leverage=None):
