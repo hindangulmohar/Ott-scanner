@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fib dip: buy the 0.886 pullback of a big jump, only when the 4h trend is up.
+"""Fib dip: buy the 0.882 pullback of a big jump, only when the 4h trend is up.
 
 Measured on 45 days of 30m OKX perps (24 pairs, 1:2.5 R:R):
   fib 0.886 + 4h uptrend, filled AT the level : 153 trades, 45% win, +0.37R net
@@ -9,8 +9,8 @@ So the edge lives in the limit order. This file ARMS the level as soon as the
 jump is done, before the pullback, so the limit can sit and wait. In the test
 only 21% of jumps came back to the level, with a median wait of 4 hours.
 
-The arm must be FRESH: only a jump that closed in the last NEW_BARS bars counts,
-and never one whose target is already behind the price.
+180-day check, 38 pairs: depth 0.886 -> 124 levels, 64 filled, +33R (+0.52R each).
+depth 0.882 -> 147 levels, 77 filled, +47R (+0.61R each). 0.882 is now in use.
 
 This is a trade idea (limit, stop, target), separate from the main scanner.
 It sends at most a few notes a day and never touches the main signals.
@@ -31,7 +31,7 @@ import ott_scanner as O
 
 FIB_STATE = "fib_state.json"
 
-DEPTH = 0.886        # retrace depth that was tested best
+DEPTH = 0.882        # retrace depth (was 0.886: 0.882 fills more and pays more)
 RR = 2.5             # reward to risk
 IMP_BARS = 8         # the jump is measured over these 30m bars (4h)
 MAX_WAIT = 24        # the pullback must come within 24 bars (12h)
@@ -141,7 +141,7 @@ def check(sym: str, cfg: dict, now: int):
 
 
 def text_for(rows) -> str:
-    lines = ["FIB DIP - 0.886 limit, 4h trend up", ""]
+    lines = ["FIB DIP - 0.882 limit, 4h trend up", ""]
     for r in rows:
         lines.append(r["symbol"])
         lines.append("  buy limit  %.8g   (-%.1f%% from now)" % (r["entry"], r["distance_pct"]))
@@ -156,7 +156,7 @@ def text_for(rows) -> str:
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description="Fib 0.886 pullback limit alert")
+    ap = argparse.ArgumentParser(description="Fib pullback limit alert")
     ap.add_argument("--config", default="config.json")
     ap.add_argument("--max-per-run", type=int, default=3)
     ap.add_argument("--state", default=FIB_STATE)
