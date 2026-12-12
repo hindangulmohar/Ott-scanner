@@ -24,6 +24,7 @@
   "reward_risk": 3.0,
   "partial_at_r": 2.0,
   "score_floor": 72,
+  "allow_shorts": false,
   "cooldown_bars": 8,
   "same_side_bars": 24,
   "leverage_used": 10,
