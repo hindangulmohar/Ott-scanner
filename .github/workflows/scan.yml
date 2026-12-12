@@ -11,7 +11,7 @@ on:
     # per candle. Repeat runs are harmless: state.json stops the same candle
     # ever being signalled twice.
     - cron: "*/10 * * * *"
-    # daily movers digest at 03:30 UTC = 09:00 IST
+    # daily movers digest and signal scoreboard at 03:30 UTC = 09:00 IST
     - cron: "30 3 * * *"
   workflow_dispatch:
     inputs:
@@ -34,6 +34,7 @@ on:
           - digest
           - movers
           - fib
+          - track
           - note
           - ott-note
 
@@ -76,6 +77,7 @@ jobs:
             digest)        python ott_scanner.py --digest ;;
             movers)        python mover_alert.py ;;
             fib)           python fib_dip.py ;;
+            track)         python signal_tracker.py --note ;;
             note)          python movers_note.py --force ;;
             ott-note)      python ott_note.py ;;
             *)             python run_scan.py ;;
@@ -109,6 +111,10 @@ jobs:
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
         run: python price_alert.py || echo "price level check failed - scans unaffected"
 
+      - name: Track every signal (fill, win, loss, missed)
+        if: github.event_name != 'schedule' || github.event.schedule != '30 3 * * *'
+        run: python signal_tracker.py || echo "tracker failed - scans unaffected"
+
       # OTT heads-up step removed on 2026-12-10: 778 green flips over 30 days
       # moved -0.01% on average over the next 2 hours, only 44% of them were up.
       # Noise, not information. ott_note.py stays for manual runs (mode ott-note).
@@ -127,12 +133,19 @@ jobs:
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
         run: python ott_scanner.py --digest
 
+      - name: Daily signal scoreboard (09:00 IST)
+        if: github.event_name == 'schedule' && github.event.schedule == '30 3 * * *'
+        env:
+          TG_TOKEN: ${{ secrets.TG_TOKEN }}
+          TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+        run: python signal_tracker.py --note || echo "scoreboard failed - scans unaffected"
+
       - name: Remember what was already signalled
         if: always()
         env:
           GH_TOKEN: ${{ secrets.GH_TOKEN }}
         run: |
-          STATES="state.json movers_state.json fib_state.json movers_note_state.json ott_note_state.json ema_cross_1h_state.json price_alerts_state.json"
+          STATES="state.json movers_state.json fib_state.json movers_note_state.json ott_note_state.json ema_cross_1h_state.json price_alerts_state.json signal_ledger.json"
           have=0
           for f in $STATES; do [ -f "$f" ] && have=1; done
           if [ "$have" = "0" ]; then
