@@ -34,6 +34,7 @@ on:
           - digest
           - movers
           - fib
+          - majors
           - track
           - note
           - ott-note
@@ -77,6 +78,7 @@ jobs:
             digest)        python ott_scanner.py --digest ;;
             movers)        python mover_alert.py ;;
             fib)           python fib_dip.py ;;
+            majors)        python majors_4h.py ;;
             track)         python signal_tracker.py --note ;;
             note)          python movers_note.py --force ;;
             ott-note)      python ott_note.py ;;
@@ -90,12 +92,19 @@ jobs:
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
         run: python mover_alert.py || echo "mover check failed - scans unaffected"
 
-      - name: Fib dip (0.886 pullback, 4h uptrend only)
+      - name: Fib dip (0.882 pullback, 4h uptrend only)
         if: github.event_name != 'schedule' || github.event.schedule != '30 3 * * *'
         env:
           TG_TOKEN: ${{ secrets.TG_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
         run: python fib_dip.py || echo "fib dip check failed - scans unaffected"
+
+      - name: BTC group 4H breakout (BTC ETH SOL BNB ADA LINK LTC ZEC)
+        if: github.event_name != 'schedule' || github.event.schedule != '30 3 * * *'
+        env:
+          TG_TOKEN: ${{ secrets.TG_TOKEN }}
+          TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+        run: python majors_4h.py || echo "majors 4h check failed - scans unaffected"
 
       - name: 1H EMA 9/20 cross (every cross, graded)
         if: github.event_name != 'schedule' || github.event.schedule != '30 3 * * *'
@@ -145,7 +154,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GH_TOKEN }}
         run: |
-          STATES="state.json movers_state.json fib_state.json movers_note_state.json ott_note_state.json ema_cross_1h_state.json price_alerts_state.json signal_ledger.json"
+          STATES="state.json movers_state.json fib_state.json movers_note_state.json ott_note_state.json ema_cross_1h_state.json price_alerts_state.json signal_ledger.json majors_4h_state.json"
           have=0
           for f in $STATES; do [ -f "$f" ] && have=1; done
           if [ "$have" = "0" ]; then
